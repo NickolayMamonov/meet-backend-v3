@@ -84,7 +84,15 @@ class IngestionService(
                     it.sourceExternalId to SavedTimepadVenue.from(it)
                 }
                 ingestionRunRepository.save(run)
-                val context = FetchContext(observedAt, saved.mapNotNull { it.sourceExternalId }.toList())
+                val context = FetchContext(
+                    observedAt,
+                    saved.map {
+                        SavedEventReference(
+                            externalId = requireNotNull(it.sourceExternalId),
+                            startsAtEpochMs = it.time,
+                        )
+                    }.toList(),
+                )
                 Triple(observedAt, provider.fetch(context), savedVenues)
             } catch (_: Exception) {
                 logger.error { "Ingestion provider failed: source=TIMEPAD reason=provider_failure" }

@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer
 import dev.whysoezzy.meet.config.TimepadProperties
 import dev.whysoezzy.meet.ingestion.FetchContext
 import dev.whysoezzy.meet.ingestion.ProviderFetchResult
+import dev.whysoezzy.meet.ingestion.SavedEventReference
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.boot.test.system.CapturedOutput
@@ -13,8 +14,10 @@ import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertContains
@@ -24,6 +27,520 @@ import kotlin.test.assertTrue
 
 @ExtendWith(OutputCaptureExtension::class)
 class TimepadProviderTest {
+    @Test
+    fun `saved refresh uses explicit query bounds to return historical and future observations`() {
+        val historical = validEvent(4100).replace(
+            "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+            "\"starts_at\": \"2026-01-10T19:00:00+03:00\"",
+        )
+        val future = validEvent(4200).replace(
+            "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+            "\"starts_at\": \"2028-01-15T19:00:00+03:00\"",
+        )
+        val requests = mutableListOf<Map<String, List<String>>>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            val query = decodeQuery(exchange.requestURI.rawQuery)
+            synchronized(requests) { requests += query }
+            val events = if (query.containsKey("event_ids")) {
+                if (query["starts_at_min"] == listOf("2026-01-09") &&
+                    query["starts_at_max"] == listOf("2028-01-16")) {
+                    listOf(historical, future)
+                } else {
+                    listOf(future)
+                }
+            } else emptyList()
+            val body = """{"total":${events.size},"values":[${events.joinToString(",")}]}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply {
+                baseUrl = "http://127.0.0.1:${server.address.port}"
+                assetBaseUrl = "https://assets.example"
+            }
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                FetchContext(
+                    Instant.parse("2026-12-31T21:00:00Z"),
+                    listOf(
+                        SavedEventReference("4100", Instant.parse("2026-01-10T16:00:00Z").toEpochMilli()),
+                        SavedEventReference("4200", Instant.parse("2028-01-15T16:00:00Z").toEpochMilli()),
+                    ),
+                ),
+            )
+            assertTrue(result is ProviderFetchResult.Complete, "unexpected result: $result")
+            assertEquals(setOf("4200"), result.accepted.map { it.sourceExternalId }.toSet())
+            assertEquals(setOf("4100"), result.rejectedSavedExternalIds)
+            assertEquals(2, result.observedCount)
+            val captured = synchronized(requests) { requests.toList() }
+            val discovery = captured.single { it.containsKey("category_ids") }
+            val saved = captured.single { it.containsKey("event_ids") }
+            assertEquals(listOf("2027-01-01"), discovery["starts_at_min"])
+            assertEquals(listOf("2027-06-30"), discovery["starts_at_max"])
+            assertEquals(listOf("2026-01-09"), saved["starts_at_min"])
+            assertEquals(listOf("2028-01-16"), saved["starts_at_max"])
+            assertEquals(listOf("4100,4200"), saved["event_ids"])
+            assertEquals(listOf("2"), saved["limit"])
+            assertEquals(
+                listOf("location,categories,ends_at,access_status,registration_data,locale"),
+                saved["fields"],
+            )
+            assertEquals(setOf("limit", "event_ids", "fields", "starts_at_min", "starts_at_max"), saved.keys)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `saved refresh requests complete history with one date-only window shared by batches`() {
+        val observed = Instant.parse("2026-12-31T21:00:00Z")
+        val stored = listOf(
+            SavedEventReference("4100", Instant.parse("2026-12-31T12:00:00Z").toEpochMilli()),
+            SavedEventReference("4200", Instant.parse("2028-01-15T12:00:00Z").toEpochMilli()),
+        )
+        val requests = mutableListOf<Map<String, List<String>>>()
+        val payload = """{"total":0,"values":[]}"""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            val query = decodeQuery(exchange.requestURI.rawQuery)
+            synchronized(requests) { requests += query }
+            val body = payload.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply {
+                baseUrl = "http://127.0.0.1:${server.address.port}"
+                assetBaseUrl = "https://assets.example"
+            }
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                FetchContext(observed, stored),
+            )
+            assertEquals(ProviderFetchResult.Incomplete("missing_saved_id"), result)
+            val all = synchronized(requests) { requests.toList() }
+            val discovery = all.single { it.containsKey("category_ids") }
+            val saved = all.single { it.containsKey("event_ids") }
+            assertEquals(listOf("2026-12-30"), saved["starts_at_min"])
+            assertEquals(listOf("2028-01-16"), saved["starts_at_max"])
+            assertEquals(listOf("4100,4200"), saved["event_ids"])
+            assertEquals(listOf("2"), saved["limit"])
+            assertEquals(
+                listOf("location,categories,ends_at,access_status,registration_data,locale"),
+                saved["fields"],
+            )
+            assertEquals(setOf("limit", "event_ids", "fields", "starts_at_min", "starts_at_max"), saved.keys)
+            assertEquals(listOf("452"), discovery["category_ids"])
+            assertEquals(listOf("379"), discovery["category_ids_exclude"])
+            assertEquals(listOf("2027-01-01"), discovery["starts_at_min"])
+            assertEquals(listOf("2027-06-30"), discovery["starts_at_max"])
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `in-envelope saved reschedule is refreshed even when old start is outside discovery`() {
+        val moved = validEvent(5100).replace(
+            "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+            "\"starts_at\": \"2027-05-02T19:00:00+03:00\"",
+        )
+        val requested = AtomicReference<Map<String, List<String>>>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            val query = decodeQuery(exchange.requestURI.rawQuery)
+            val events = if (query.containsKey("event_ids")) {
+                requested.set(query)
+                listOf(moved)
+            } else emptyList()
+            val body = """{"total":${events.size},"values":[${events.joinToString(",")}]}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply {
+                baseUrl = "http://127.0.0.1:${server.address.port}"
+                assetBaseUrl = "https://assets.example"
+            }
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                FetchContext(
+                    Instant.parse("2026-10-21T10:00:00Z"),
+                    listOf(SavedEventReference("5100", Instant.parse("2027-05-01T16:00:00Z").toEpochMilli())),
+                ),
+            )
+            val complete = result as ProviderFetchResult.Complete
+            assertEquals(1, complete.observedCount)
+            assertEquals(1, complete.accepted.size)
+            assertEquals(Instant.parse("2027-05-02T16:00:00Z").toEpochMilli(), complete.accepted.single().startsAtEpochMs)
+            assertEquals(listOf("2026-10-20"), requested.get()["starts_at_min"])
+            assertEquals(listOf("2027-05-02"), requested.get()["starts_at_max"])
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `backward in-envelope saved reschedule is refreshed`() {
+        val moved = validEvent(5150).replace(
+            "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+            "\"starts_at\": \"2027-05-14T19:00:00+03:00\"",
+        )
+        val result = fetchResponses(
+            listOf("""{"total":0,"values":[]}""", """{"total":1,"values":[$moved]}"""),
+            savedIds = listOf("5150"),
+            savedTimes = listOf(Instant.parse("2027-05-15T16:00:00Z").toEpochMilli()),
+        )
+        val complete = result as ProviderFetchResult.Complete
+        assertEquals(1, complete.accepted.size)
+        assertEquals(Instant.parse("2027-05-14T16:00:00Z").toEpochMilli(), complete.accepted.single().startsAtEpochMs)
+    }
+
+    @Test
+    fun `reschedules beyond either client window edge fail complete snapshot closed`() {
+        for (movedStart in listOf("2026-10-19T12:00:00+03:00", "2027-04-21T12:00:00+03:00")) {
+            val query = AtomicReference<Map<String, List<String>>>()
+            val moved = validEvent(5200).replace(
+                "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+                "\"starts_at\": \"$movedStart\"",
+            )
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/events.json") { exchange ->
+                val params = decodeQuery(exchange.requestURI.rawQuery)
+                val isSaved = params.containsKey("event_ids")
+                if (isSaved) query.set(params)
+                val inWindow = if (isSaved) {
+                    val lower = LocalDate.parse(params.getValue("starts_at_min").single())
+                    val upper = LocalDate.parse(params.getValue("starts_at_max").single())
+                    val movedDate = OffsetDateTime.parse(movedStart).toLocalDate()
+                    movedDate in lower..upper
+                } else {
+                    false
+                }
+                val events = if (isSaved) {
+                    if (inWindow) listOf(moved) else emptyList()
+                } else {
+                    listOf(validEvent(5201))
+                }
+                val body = """{"total":${events.size},"values":[${events.joinToString(",")}]}""".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            server.start()
+            try {
+                val props = TimepadProperties().apply {
+                    baseUrl = "http://127.0.0.1:${server.address.port}"
+                    assetBaseUrl = "https://assets.example"
+                }
+                val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                    FetchContext(
+                        Instant.parse("2026-10-21T10:00:00Z"),
+                        listOf(SavedEventReference("5200", Instant.parse("2026-12-15T16:00:00Z").toEpochMilli())),
+                    ),
+                )
+                assertEquals(ProviderFetchResult.Incomplete("missing_saved_id"), result)
+                assertEquals(listOf("2026-10-20"), query.get()["starts_at_min"])
+                assertEquals(listOf("2027-04-20"), query.get()["starts_at_max"])
+            } finally {
+                server.stop(0)
+            }
+        }
+    }
+
+    @Test
+    fun `saved date window handles Moscow offsets leap day and non-2026 clocks`() {
+        val dates = listOf(
+            listOf(Instant.parse("2028-03-01T00:00:00Z"), "2028-02-28", "2028-08-29"),
+            listOf(Instant.parse("2031-01-01T00:00:00Z"), "2030-12-31", "2031-07-01"),
+        )
+        dates.forEachIndexed { index, case ->
+            val observed = case[0] as Instant
+            val lowerBound = case[1] as String
+            val upperBound = case[2] as String
+            val storedYear = if (index == 0) 2028 else 2031
+            val requested = AtomicReference<Map<String, List<String>>>()
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/events.json") { exchange ->
+                val query = decodeQuery(exchange.requestURI.rawQuery)
+                if (query.containsKey("event_ids")) requested.set(query)
+                val body = """{"total":0,"values":[]}""".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            server.start()
+            try {
+                val props = TimepadProperties().apply {
+                    baseUrl = "http://127.0.0.1:${server.address.port}"
+                    assetBaseUrl = "https://assets.example"
+                }
+                val storedLocal = if (index == 0) {
+                    ZonedDateTime.of(2028, 2, 29, 23, 30, 0, 0, ZoneId.of("Europe/Moscow"))
+                } else {
+                    ZonedDateTime.of(storedYear, 1, 1, 0, 30, 0, 0, ZoneId.of("Europe/Moscow"))
+                }
+                val stored = SavedEventReference("500$index", storedLocal.toInstant().toEpochMilli())
+                TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                    FetchContext(observed, listOf(stored)),
+                )
+                val query = requested.get()
+                assertEquals(listOf(lowerBound), query["starts_at_min"])
+                assertEquals(listOf(upperBound), query["starts_at_max"])
+                assertEquals(setOf("limit", "event_ids", "fields", "starts_at_min", "starts_at_max"), query.keys)
+            } finally {
+                server.stop(0)
+            }
+        }
+    }
+
+    @Test
+    fun `unrepresentable saved window fails before any HTTP request`() {
+        val calls = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            calls.incrementAndGet()
+            exchange.sendResponseHeaders(200, 0)
+            exchange.close()
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply { baseUrl = "http://127.0.0.1:${server.address.port}" }
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                FetchContext(Instant.MAX, listOf(SavedEventReference("1", Long.MIN_VALUE))),
+            )
+            assertEquals(ProviderFetchResult.Incomplete("saved_date_window"), result)
+            assertEquals(0, calls.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `locally representable extreme stored epochs are serialized without provider-domain clamps`() {
+        val queries = mutableListOf<Map<String, List<String>>>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            val query = decodeQuery(exchange.requestURI.rawQuery)
+            if (query.containsKey("event_ids")) synchronized(queries) { queries += query }
+            val body = """{"total":0,"values":[]}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(if (query.containsKey("event_ids")) 400 else 200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply { baseUrl = "http://127.0.0.1:${server.address.port}" }
+            val context = FetchContext(
+                Instant.parse("2026-10-21T10:00:00Z"),
+                listOf(
+                    SavedEventReference("1", Long.MIN_VALUE),
+                    SavedEventReference("2", Long.MAX_VALUE),
+                ),
+            )
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(context)
+            assertEquals(ProviderFetchResult.Incomplete("provider_failure"), result)
+            val query = synchronized(queries) { queries.single() }
+            val expectedMin = Instant.ofEpochMilli(Long.MIN_VALUE).atZone(ZoneId.of("Europe/Moscow"))
+                .toLocalDate().minusDays(1).toString()
+            val expectedMax = Instant.ofEpochMilli(Long.MAX_VALUE).atZone(ZoneId.of("Europe/Moscow"))
+                .toLocalDate().plusDays(1).toString()
+            assertEquals(listOf(expectedMin), query["starts_at_min"])
+            assertEquals(listOf(expectedMax), query["starts_at_max"])
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `saved batches preserve all IDs and reuse exact window through the 500 ID budget`() {
+        for (count in listOf(100, 101, 500)) {
+            val requests = mutableListOf<Map<String, List<String>>>()
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/events.json") { exchange ->
+                val query = decodeQuery(exchange.requestURI.rawQuery)
+                val events = if (query.containsKey("event_ids")) {
+                    synchronized(requests) { requests += query }
+                    query.getValue("event_ids").single().split(",").map { validEvent(it.toInt()) }
+                } else emptyList()
+                val body = """{"total":${events.size},"values":[${events.joinToString(",")}]}""".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            server.start()
+            try {
+                val props = TimepadProperties().apply {
+                    baseUrl = "http://127.0.0.1:${server.address.port}"
+                    assetBaseUrl = "https://assets.example"
+                }
+                val saved = (1..count).map {
+                    SavedEventReference(it.toString(), Instant.parse("2026-12-15T16:00:00Z").toEpochMilli())
+                }
+                val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                    FetchContext(Instant.parse("2026-10-21T10:00:00Z"), saved),
+                )
+                assertTrue(result is ProviderFetchResult.Complete, "count=$count result=$result")
+                assertEquals(count, result.accepted.size)
+                val batches = synchronized(requests) { requests.toList() }
+                assertEquals((count + 99) / 100, batches.size)
+                assertEquals(count, batches.sumOf { it.getValue("event_ids").single().split(",").size })
+                assertTrue(batches.all { it["starts_at_min"] == listOf("2026-10-20") })
+                assertTrue(batches.all { it["starts_at_max"] == listOf("2027-04-20") })
+                assertTrue(batches.all { it.keys == setOf(
+                    "limit", "event_ids", "fields", "starts_at_min", "starts_at_max",
+                ) })
+            } finally {
+                server.stop(0)
+            }
+        }
+    }
+
+    @Test
+    fun `saved response at both computed window boundaries is observed with exact query bounds`() {
+        val stored = Instant.parse("2026-12-15T16:00:00Z").toEpochMilli()
+        val cases = listOf(
+            "2026-10-20T12:00:00+03:00" to false,
+            "2027-04-20T12:00:00+03:00" to true,
+        )
+        for ((boundary, accepted) in cases) {
+            val id = if (accepted) 5301 else 5300
+            val event = validEvent(id).replace(
+                "\"starts_at\": \"2026-12-15T19:00:00+03:00\"",
+                "\"starts_at\": \"$boundary\"",
+            )
+            val requests = mutableListOf<Map<String, List<String>>>()
+            val fetched = fetchResponses(
+                listOf("""{"total":0,"values":[]}""", """{"total":1,"values":[$event]}"""),
+                savedIds = listOf(id.toString()),
+                savedTimes = listOf(stored),
+                onRequest = { requests += it },
+            )
+            val result = fetched as? ProviderFetchResult.Complete
+                ?: error("boundary $boundary was not a complete observation: $fetched")
+            assertEquals(1, result.observedCount, "boundary $boundary")
+            assertEquals(
+                if (accepted) setOf(id.toString()) else emptySet(),
+                result.accepted.map { it.sourceExternalId }.toSet(),
+                "accepted IDs at $boundary",
+            )
+            assertEquals(
+                if (accepted) emptySet() else setOf(id.toString()),
+                result.rejectedSavedExternalIds,
+                "rejected saved IDs at $boundary",
+            )
+            val savedRequest = requests.single { it.containsKey("event_ids") }
+            assertEquals(listOf("2026-10-20"), savedRequest["starts_at_min"])
+            assertEquals(listOf("2027-04-20"), savedRequest["starts_at_max"])
+        }
+    }
+
+    @Test
+    fun `duplicate saved inputs remain explicit in request and duplicate or unexpected responses fail closed`() {
+        val event = validEvent(5400)
+        val duplicateResult = fetchResponses(
+            listOf(
+                """{"total":0,"values":[]}""",
+                """{"total":2,"values":[$event,$event]}""",
+            ),
+            savedIds = listOf("5400", "5400"),
+        )
+        assertEquals(ProviderFetchResult.Incomplete("saved_id_conflict"), duplicateResult)
+
+        val unexpected = validEvent(5401)
+        assertEquals(
+            ProviderFetchResult.Incomplete("saved_id_conflict"),
+            fetchResponses(
+                listOf("""{"total":0,"values":[]}""", """{"total":1,"values":[$unexpected]}"""),
+                savedIds = listOf("5400"),
+            ),
+        )
+        val nonpositive = validEvent(0)
+        assertEquals(
+            ProviderFetchResult.Incomplete("saved_id_conflict"),
+            fetchResponses(
+                listOf("""{"total":0,"values":[]}""", """{"total":1,"values":[$nonpositive]}"""),
+                savedIds = listOf("5400"),
+            ),
+        )
+    }
+
+    @Test
+    fun `saved response missing envelope fields and invalid JSON fail closed`() {
+        val cases = listOf(
+            """{"values":[${validEvent(5500)}]}""" to "missing_saved_id",
+            """{"total":1}""" to "missing_saved_values",
+            """not-json""" to "provider_failure",
+        )
+        cases.forEach { (savedPayload, reason) ->
+            assertEquals(
+                ProviderFetchResult.Incomplete(reason),
+                fetchResponses(listOf("""{"total":0,"values":[]}""", savedPayload), savedIds = listOf("5500")),
+            )
+        }
+    }
+
+    @Test
+    fun `saved event without end retains existing start-time rejection policy`() {
+        val noEnd = validEvent(5550).replace(
+            "\"starts_at\": \"2026-12-15T19:00:00+03:00\",",
+            "\"starts_at\": \"2026-10-20T12:00:00+03:00\",",
+        )
+        val result = fetchResponses(
+            listOf("""{"total":0,"values":[]}""", """{"total":1,"values":[$noEnd]}"""),
+            savedIds = listOf("5550"),
+        ) as ProviderFetchResult.Complete
+        assertTrue(result.accepted.isEmpty())
+        assertEquals(setOf("5550"), result.rejectedSavedExternalIds)
+        assertEquals(1, result.observedCount)
+    }
+
+    @Test
+    fun `failure in later saved batch discards earlier batch observations`() {
+        val ids = (1..101).map(Int::toString)
+        val firstBatch = (1..100).joinToString(",") { validEvent(it) }
+        val result = fetchResponses(
+            listOf(
+                """{"total":0,"values":[]}""",
+                """{"total":100,"values":[$firstBatch]}""",
+                """{"total":0,"values":[]}""",
+            ),
+            savedIds = ids,
+        )
+        assertEquals(ProviderFetchResult.Incomplete("missing_saved_id"), result)
+    }
+
+    @Test
+    fun `empty saved context sends only the discovery request`() {
+        val requests = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/events.json") { exchange ->
+            requests.incrementAndGet()
+            val body = """{"total":0,"values":[]}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val props = TimepadProperties().apply {
+                baseUrl = "http://127.0.0.1:${server.address.port}"
+                assetBaseUrl = "https://assets.example"
+            }
+            val result = TimepadProvider(props, TimepadHttpClient(props, ObjectMapper())).fetch(
+                FetchContext(Instant.parse("2026-10-21T10:00:00Z"), emptyList()),
+            )
+            assertEquals(ProviderFetchResult.Complete(emptyList(), emptySet(), 0), result)
+            assertEquals(1, requests.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test
     fun `maps representative Timepad payload without changing source semantics`() {
         val payload =
@@ -90,6 +607,7 @@ class TimepadProviderTest {
             assertContains(requestQuery.get(), "ends_at")
             val query = URLDecoder.decode(requestQuery.get(), StandardCharsets.UTF_8)
             assertFalse(query.contains("cities="))
+            assertFalse(decodeQuery(requestQuery.get()).containsKey("event_ids"))
             assertContains(query, "category_ids=452")
             assertContains(query, "category_ids_exclude=379")
             assertContains(query, "limit=100")
@@ -380,10 +898,13 @@ class TimepadProviderTest {
     private fun fetchResponses(
         payloads: List<String>,
         savedIds: List<String> = emptyList(),
+        savedTimes: List<Long> = savedIds.map { Instant.parse("2026-12-15T16:00:00Z").toEpochMilli() },
+        onRequest: (Map<String, List<String>>) -> Unit = {},
     ): ProviderFetchResult {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val requestIndex = AtomicInteger()
         server.createContext("/events.json") { exchange ->
+            onRequest(decodeQuery(exchange.requestURI.rawQuery))
             val index = requestIndex.getAndIncrement().coerceAtMost(payloads.lastIndex)
             val body = payloads[index].toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
@@ -397,7 +918,10 @@ class TimepadProviderTest {
                 assetBaseUrl = "https://assets.example"
             }
             return TimepadProvider(properties, TimepadHttpClient(properties, ObjectMapper())).fetch(
-                FetchContext(Instant.parse("2026-10-21T10:00:00Z"), savedIds),
+                FetchContext(
+                    Instant.parse("2026-10-21T10:00:00Z"),
+                    savedIds.zip(savedTimes).map { (id, time) -> SavedEventReference(id, time) },
+                ),
             )
         } finally {
             server.stop(0)
@@ -417,6 +941,13 @@ class TimepadProviderTest {
           "categories": []
         }
     """.trimIndent()
+
+    private fun decodeQuery(rawQuery: String): Map<String, List<String>> =
+        rawQuery.split("&").map { part ->
+            val (key, value) = part.split("=", limit = 2)
+            URLDecoder.decode(key, StandardCharsets.UTF_8) to
+                URLDecoder.decode(value, StandardCharsets.UTF_8)
+        }.groupBy({ it.first }, { it.second })
 
     private fun withOnlineVenue(event: String, field: OnlineMarkerField): String =
         when (field) {

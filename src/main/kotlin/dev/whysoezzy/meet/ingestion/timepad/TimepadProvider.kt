@@ -6,14 +6,17 @@ import dev.whysoezzy.meet.ingestion.EventProvider
 import dev.whysoezzy.meet.ingestion.FetchContext
 import dev.whysoezzy.meet.ingestion.ProviderFetchResult
 import dev.whysoezzy.meet.ingestion.RawEvent
+import dev.whysoezzy.meet.ingestion.SavedEventReference
 import mu.KotlinLogging
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.stereotype.Component
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.DateTimeException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private val logger = KotlinLogging.logger {}
 
@@ -28,12 +31,20 @@ class TimepadProvider(
 
     override fun fetch(context: FetchContext): ProviderFetchResult {
         val zone = ZoneId.of(props.zone)
-        val observedAt = context.observedAt.toEpochMilli()
-        val observedDate = context.observedAt.atZone(zone).toLocalDate()
-        val startMin = observedDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
-        val startMax = observedDate.plusDays(180).format(DateTimeFormatter.ISO_LOCAL_DATE)
-        if (context.savedExternalIds.size > 500) return ProviderFetchResult.Incomplete("saved_id_budget")
+        val savedExternalIds = context.savedExternalIds
+        if (savedExternalIds.size > 500) return ProviderFetchResult.Incomplete("saved_id_budget")
+        val savedWindow = try {
+            savedRequestWindow(context, zone)
+        } catch (_: DateTimeException) {
+            return ProviderFetchResult.Incomplete("saved_date_window")
+        } catch (_: ArithmeticException) {
+            return ProviderFetchResult.Incomplete("saved_date_window")
+        }
         return try {
+            val observedAt = context.observedAt.toEpochMilli()
+            val observedDate = context.observedAt.atZone(zone).toLocalDate()
+            val startMin = observedDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val startMax = observedDate.plusDays(180).format(DateTimeFormatter.ISO_LOCAL_DATE)
             val discovery = linkedMapOf<String, TimepadEvent>()
             val conflictingNewIds = mutableSetOf<String>()
             var page = 0
@@ -66,7 +77,7 @@ class TimepadProvider(
                     if (id in conflictingNewIds) return@forEach
                     val previous = discovery.putIfAbsent(id, event)
                     if (previous != null && previous != event) {
-                        if (id in context.savedExternalIds) {
+                        if (id in savedExternalIds) {
                             return ProviderFetchResult.Incomplete("saved_id_conflict")
                         }
                         discovery.remove(id)
@@ -78,8 +89,9 @@ class TimepadProvider(
             }
 
             val refreshed = linkedMapOf<String, TimepadEvent>()
-            context.savedExternalIds.chunked(100).forEach { ids ->
-                val response = requestSaved(ids)
+            context.savedEvents.chunked(100).forEach { batch ->
+                val ids = batch.map(SavedEventReference::externalId)
+                val response = requestSaved(ids, requireNotNull(savedWindow))
                 val values = response.values ?: return ProviderFetchResult.Incomplete("missing_saved_values")
                 if (response.total != ids.size || values.size != ids.size || values.size > 100) {
                     return ProviderFetchResult.Incomplete("missing_saved_id")
@@ -97,7 +109,7 @@ class TimepadProvider(
                     }
                 }
             }
-            if (!refreshed.keys.containsAll(context.savedExternalIds)) {
+            if (!refreshed.keys.containsAll(savedExternalIds)) {
                 return ProviderFetchResult.Incomplete("missing_saved_id")
             }
             refreshed.forEach { (id, event) ->
@@ -115,9 +127,9 @@ class TimepadProvider(
             val rejectedSaved = mutableSetOf<String>()
             discovery.forEach { (id, event) ->
                 try {
-                    accepted += event.toRawEvent(zone, observedAt, id in context.savedExternalIds)
+                    accepted += event.toRawEvent(zone, observedAt, id in savedExternalIds)
                 } catch (rejection: EventMappingRejection) {
-                    if (id in context.savedExternalIds) rejectedSaved += id
+                    if (id in savedExternalIds) rejectedSaved += id
                 }
             }
             logger.info { "Timepad snapshot complete observed=${discovery.size} accepted=${accepted.size}" }
@@ -140,12 +152,32 @@ class TimepadProvider(
             "category_ids_exclude" to "379",
         ))
 
-    private fun requestSaved(ids: List<String>): TimepadEventsResponse =
+    private fun requestSaved(ids: List<String>, window: SavedRequestWindow): TimepadEventsResponse =
         httpClient.fetch(endpoint(
             "limit" to ids.size.toString(),
             "event_ids" to ids.joinToString(","),
             "fields" to "location,categories,ends_at,access_status,registration_data,locale",
+            "starts_at_min" to window.startMin,
+            "starts_at_max" to window.startMax,
         ))
+
+    private fun savedRequestWindow(context: FetchContext, zone: ZoneId): SavedRequestWindow? {
+        if (context.savedEvents.isEmpty()) return null
+        val observedDate = context.observedAt.atZone(zone).toLocalDate()
+        var earliest = observedDate
+        var latest = observedDate.plusDays(180)
+        context.savedEvents.forEach { reference ->
+            val storedDate = Instant.ofEpochMilli(reference.startsAtEpochMs).atZone(zone).toLocalDate()
+            if (storedDate.isBefore(earliest)) earliest = storedDate
+            if (storedDate.isAfter(latest)) latest = storedDate
+        }
+        return SavedRequestWindow(
+            startMin = earliest.minusDays(1).format(DateTimeFormatter.ISO_LOCAL_DATE),
+            startMax = latest.plusDays(1).format(DateTimeFormatter.ISO_LOCAL_DATE),
+        )
+    }
+
+    private data class SavedRequestWindow(val startMin: String, val startMax: String)
 
     private fun endpoint(vararg query: Pair<String, String>): URI {
         val base = URI(props.baseUrl)
