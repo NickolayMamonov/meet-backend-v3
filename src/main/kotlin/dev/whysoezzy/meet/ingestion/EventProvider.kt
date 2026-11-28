@@ -17,7 +17,15 @@ interface EventProvider {
 
 data class FetchContext(
     val observedAt: Instant,
-    val savedExternalIds: List<String>,
+    val savedEvents: List<SavedEventReference>,
+) {
+    val savedExternalIds: List<String>
+        get() = savedEvents.map(SavedEventReference::externalId)
+}
+
+data class SavedEventReference(
+    val externalId: String,
+    val startsAtEpochMs: Long,
 )
 
 sealed interface ProviderFetchResult {

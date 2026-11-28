@@ -7,6 +7,8 @@ import dev.whysoezzy.meet.domain.entity.Meeting
 import dev.whysoezzy.meet.domain.repository.IngestionRunRepository
 import dev.whysoezzy.meet.domain.repository.MeetingRepository
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
@@ -31,6 +33,57 @@ import kotlin.test.assertFalse
 
 class TimepadIngestionOrchestrationTest {
     @Test
+    fun `timepad context copies exact saved IDs and stored starts after budget check`() {
+        val first = saved(raw("legacy")).also { it.time = 1_700_000_000_123 }
+        val second = saved(raw("future")).also { it.time = 1_900_000_000_456 }
+        val provider = CapturingProvider()
+        val (service, _, _) = service(provider, saved = listOf(first, second))
+
+        service.runProvider(provider)
+
+        assertEquals(
+            listOf(
+                SavedEventReference("legacy", first.time),
+                SavedEventReference("future", second.time),
+            ),
+            provider.context!!.savedEvents,
+        )
+        first.time = 123
+        assertEquals(1_700_000_000_123, provider.context!!.savedEvents.first().startsAtEpochMs)
+    }
+
+    @Test
+    fun `unexpected null saved ID fails before provider fetch`() {
+        val malformed = saved(raw("nonnull")).also { it.sourceExternalId = null }
+        val provider = ControlledProvider { error("fetch must not run") }
+        val (service, apply, upsert) = service(provider, saved = listOf(malformed))
+
+        val result = service.runProvider(provider)
+
+        assertEquals(IngestionStatus.FAILED, result.status)
+        assertEquals(0, provider.calls.get())
+        verifyNoInteractions(apply, upsert)
+    }
+
+    @Test
+    fun `saved ID budget accepts exactly 500 and rejects 501 before fetch`() {
+        for (count in listOf(500, 501)) {
+            val rows = (1..count).map { saved(raw("id-$it")) }
+            val provider = ControlledProvider { ProviderFetchResult.Incomplete("fixture") }
+            val (service, apply, upsert) = service(provider, saved = rows)
+            val result = service.runProvider(provider)
+            if (count == 500) {
+                assertEquals(1, provider.calls.get())
+                assertEquals("fixture", result.errorMessage?.substringAfterLast(": "))
+            } else {
+                assertEquals(0, provider.calls.get())
+                assertEquals("Timepad snapshot incomplete: saved_id_budget", result.errorMessage)
+            }
+            verifyNoInteractions(apply, upsert)
+        }
+    }
+
+    @Test
     fun `incomplete provider observation never invokes catalog apply`() {
         val provider = ControlledProvider { ProviderFetchResult.Incomplete("missing_saved_id") }
         val (service, apply, upsert) = service(provider)
@@ -40,6 +93,56 @@ class TimepadIngestionOrchestrationTest {
         assertEquals(IngestionStatus.FAILED, result.status)
         assertEquals("Timepad snapshot incomplete: missing_saved_id", result.errorMessage)
         assertEquals(1, provider.calls.get())
+        verifyNoInteractions(apply, upsert)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "missing_total",
+        "missing_values",
+        "missing_saved_values",
+        "missing_saved_id",
+        "saved_id_conflict",
+        "changing_saved_observation",
+        "saved_date_window",
+        "saved_id_budget",
+        "discovery_budget",
+        "provider_failure",
+        "discovery_page_budget",
+        "category_budget",
+        "changing_total",
+        "short_page",
+        "invalid_id",
+        "observation_budget",
+    ])
+    fun `every incomplete provider category fails with zero counters and no apply`(reason: String) {
+        val provider = ControlledProvider { ProviderFetchResult.Incomplete(reason) }
+        val (service, apply, upsert) = service(provider)
+
+        val result = service.runProvider(provider)
+
+        assertEquals(IngestionStatus.FAILED, result.status)
+        assertEquals(0, result.fetchedCount)
+        assertEquals(0, result.createdCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals("Timepad snapshot incomplete: $reason", result.errorMessage)
+        verifyNoInteractions(apply, upsert)
+    }
+
+    @Test
+    fun `saved date window failure has no apply or point enrichment`() {
+        val provider = ControlledProvider { ProviderFetchResult.Incomplete("saved_date_window") }
+        val (service, apply, upsert) = service(provider)
+
+        val result = service.runProvider(provider)
+
+        assertEquals(IngestionStatus.FAILED, result.status)
+        assertEquals(0, result.fetchedCount)
+        assertEquals(0, result.createdCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals("Timepad snapshot incomplete: saved_date_window", result.errorMessage)
         verifyNoInteractions(apply, upsert)
     }
 
@@ -281,6 +384,15 @@ class TimepadIngestionOrchestrationTest {
         override fun fetch(context: FetchContext): ProviderFetchResult {
             calls.incrementAndGet()
             return response()
+        }
+    }
+
+    private class CapturingProvider : EventProvider {
+        var context: FetchContext? = null
+        override fun source() = EventSource.TIMEPAD
+        override fun fetch(context: FetchContext): ProviderFetchResult {
+            this.context = context
+            return ProviderFetchResult.Incomplete("captured")
         }
     }
 }

@@ -183,6 +183,191 @@ class TimepadCatalogPostgresTest : IntegrationTestSupport() {
     }
 
     @Test
+    fun `complete refresh preserves manual relationships and historical saved row while refreshing future row`() {
+        val fixture = fixture()
+        val manual = (2..6).map { index ->
+            meetings.save(
+                Meeting(
+                    title = "Manual complete fixture $index",
+                    description = "Keep unchanged",
+                    imageUrl = "https://example.test/manual-$index.png",
+                    time = Instant.parse("2026-11-01T10:00:00Z").toEpochMilli() + index,
+                    date = "01.11.2026",
+                    address = "Manual street $index",
+                    latitude = 55.75,
+                    longitude = 37.61,
+                    source = EventSource.MANUAL,
+                    demoCatalogKey = "complete-refresh-manual-$index",
+                    communityHost = fixture.community,
+                    tags = mutableSetOf(fixture.kotlin),
+                    participants = mutableSetOf(fixture.bob),
+                ),
+            )
+        }
+        val manualRows = listOf(fixture.meeting) + manual
+        val manualIds = manualRows.map { it.id!! }
+        val originalTitles = manualRows.associate { it.id!! to it.title }
+        val historical = meetings.save(
+            Meeting(
+                title = "Historical saved",
+                description = "Keep history",
+                imageUrl = "",
+                time = Instant.parse("2020-01-01T10:00:00Z").toEpochMilli(),
+                date = "01.01.2020",
+                address = "History road",
+                latitude = 55.75,
+                longitude = 37.61,
+                source = EventSource.TIMEPAD,
+                sourceExternalId = "historical-4100",
+                timepadEligibleUntilMs = Instant.parse("2026-10-20T10:00:00Z").toEpochMilli(),
+            ),
+        )
+        val future = meetings.save(
+            Meeting(
+                title = "Future saved before refresh",
+                description = "Old",
+                imageUrl = "",
+                time = Instant.parse("2028-01-10T10:00:00Z").toEpochMilli(),
+                date = "10.01.2028",
+                address = "Future road",
+                latitude = 55.75,
+                longitude = 37.61,
+                source = EventSource.TIMEPAD,
+                sourceExternalId = "future-4200",
+                timepadEligibleUntilMs = 1,
+            ),
+        )
+        val observedAt = Instant.parse("2026-10-21T10:00:00Z")
+        val run = ingestionRuns.save(IngestionRun(EventSource.TIMEPAD))
+
+        catalogApply.apply(
+            run,
+            observedAt,
+            ProviderFetchResult.Complete(
+                accepted = listOf(raw("future-4200", "Future saved refreshed")),
+                rejectedSavedExternalIds = setOf("historical-4100"),
+                observedCount = 2,
+            ),
+        )
+
+        val refreshed = meetings.findBySourceAndSourceExternalId(EventSource.TIMEPAD, "future-4200")!!
+        assertEquals(future.id, refreshed.id)
+        assertEquals("Future saved refreshed", refreshed.title)
+        assertEquals(observedAt.toEpochMilli() + 72 * 60 * 60 * 1000, refreshed.timepadEligibleUntilMs)
+        val retainedHistory = meetings.findById(historical.id!!).orElseThrow()
+        assertEquals("Historical saved", retainedHistory.title)
+        assertEquals(Instant.parse("2020-01-01T10:00:00Z").toEpochMilli(), retainedHistory.time)
+        assertNull(retainedHistory.timepadEligibleUntilMs)
+        assertEquals(originalTitles, manualRows.associate {
+            it.id!! to meetings.findById(it.id!!).orElseThrow().title
+        })
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meetings WHERE source = 'MANUAL' AND id IN (${manualIds.joinToString(",")})",
+            Long::class.java,
+        ))
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meeting_tags WHERE tag_id = ? AND meeting_id IN (${manualIds.joinToString(",")})",
+            Long::class.java,
+            fixture.kotlin.id,
+        ))
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meeting_participants WHERE user_id = ? AND meeting_id IN (${manualIds.joinToString(",")})",
+            Long::class.java,
+            fixture.bob.id,
+        ))
+        assertEquals(IngestionStatus.SUCCESS, ingestionRuns.findById(run.id!!).orElseThrow().status)
+    }
+
+    @Test
+    fun `incomplete snapshot persists only failed journal and preserves manual and saved history`() {
+        val manual = fixture()
+        val manualRecords = (2..6).map { index ->
+            meetings.save(
+                Meeting(
+                    title = "Manual synthetic fixture $index",
+                    description = "Preserve manual history",
+                    imageUrl = "https://example.test/manual-$index.png",
+                    time = Instant.parse("2026-11-01T10:00:00Z").toEpochMilli() + index,
+                    date = "01.11.2026",
+                    address = "Manual street $index",
+                    latitude = 55.75,
+                    longitude = 37.61,
+                    source = EventSource.MANUAL,
+                    demoCatalogKey = "saved-refresh-manual-$index",
+                    communityHost = manual.community,
+                    tags = mutableSetOf(manual.kotlin),
+                    participants = mutableSetOf(manual.bob),
+                ),
+            )
+        }
+        val manualIds = setOf(manual.meeting.id!!) + manualRecords.mapNotNull { it.id }
+        val observedAt = Instant.parse("2026-10-21T10:00:00Z")
+        val oldExpiry = observedAt.toEpochMilli() - 60_000
+        val saved = meetings.save(
+            Meeting(
+                title = "Historical saved Timepad row",
+                description = "Existing source history",
+                imageUrl = "",
+                time = Instant.parse("2025-02-03T10:00:00Z").toEpochMilli(),
+                date = "03.02.2025",
+                address = "Legacy street 1",
+                latitude = 55.75,
+                longitude = 37.61,
+                source = EventSource.TIMEPAD,
+                sourceExternalId = "4100",
+                timepadEligibleUntilMs = oldExpiry,
+            ),
+        )
+        val manualTitle = manual.meeting.title
+        val provider = object : EventProvider {
+            override fun source() = EventSource.TIMEPAD
+            override fun fetch(context: FetchContext): ProviderFetchResult {
+                assertEquals(listOf("4100"), context.savedExternalIds)
+                assertEquals(saved.time, context.savedEvents.single().startsAtEpochMs)
+                return ProviderFetchResult.Incomplete("missing_saved_id")
+            }
+        }
+
+        val run = ingestion.runProvider(provider)
+
+        assertEquals(IngestionStatus.FAILED, run.status)
+        assertEquals(0, run.fetchedCount)
+        assertEquals(0, run.createdCount)
+        assertEquals(0, run.updatedCount)
+        assertEquals(0, run.skippedCount)
+        val unchangedSaved = meetings.findById(saved.id!!).orElseThrow()
+        assertEquals("Historical saved Timepad row", unchangedSaved.title)
+        assertEquals(oldExpiry, unchangedSaved.timepadEligibleUntilMs)
+        assertNull(meetings.findVisibleById(saved.id!!, observedAt.toEpochMilli()))
+        val unchangedManual = meetings.findById(manual.meeting.id!!).orElseThrow()
+        assertEquals(manualTitle, unchangedManual.title)
+        assertEquals(EventSource.MANUAL, unchangedManual.source)
+        assertEquals(7, meetings.count())
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meetings WHERE source = 'MANUAL' AND community_host_id = ?",
+            Long::class.java,
+            manual.community.id,
+        ))
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meeting_tags WHERE tag_id = ? AND meeting_id IN (${manualIds.joinToString(",")})",
+            Long::class.java,
+            manual.kotlin.id,
+        ))
+        assertEquals(6L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM meeting_participants WHERE user_id = ? AND meeting_id IN (${manualIds.joinToString(",")})",
+            Long::class.java,
+            manual.bob.id,
+        ))
+        assertEquals(1L, jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM community_subscribers WHERE community_id = ? AND user_id = ?",
+            Long::class.java,
+            manual.community.id,
+            manual.bob.id,
+        ))
+        assertEquals(IngestionStatus.FAILED, ingestionRuns.findById(run.id!!).orElseThrow().status)
+    }
+
+    @Test
     fun `failed later upsert rolls back earlier catalog write and success journal`() {
         val observedAt = Instant.parse("2026-10-21T10:00:00Z")
         val run = ingestionRuns.save(IngestionRun(source = EventSource.TIMEPAD))

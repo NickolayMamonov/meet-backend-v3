@@ -76,6 +76,23 @@ weaken policy to populate the app. The 72-hour expiry bounds stale exposure
 since the last accepted observation, not organizer truth. Repeatedly accepted
 misleading facts and already in-flight push sends cannot be recalled.
 
+Saved Timepad rows are requested with explicit `starts_at_min` and
+`starts_at_max` date-only values. The bounds are derived in the configured
+Moscow zone from the captured run time and every stored saved-event start:
+the earlier date is expanded by one day, and the later of the stored dates or
+the 180-calendar-day discovery horizon is expanded by one day. One immutable
+pair is reused for every saved-ID batch; the existing all-ID completeness
+checks and 500-ID cap remain in force. End times do not affect request bounds.
+
+This is a bounded client request strategy, not a guarantee of Timepad's
+undocumented date-range behavior or universal reschedule recovery. A provider
+rejection or any omitted, unknown, private, or otherwise unavailable saved ID
+still fails the entire snapshot: no catalog changes or eligibility refresh
+occur, and valid discovery results in that incomplete response are not applied.
+An out-of-window reschedule can therefore continue to block all catalog
+updates until the provider returns a complete saved-ID snapshot. Omission is
+never interpreted as cancellation or permission to delete saved history.
+
 Provider access, credentials, live import, VM use, production migration, and
 actual enablement require separate operator authorization. This source change
 does not claim those checks have occurred.
