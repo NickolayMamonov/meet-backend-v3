@@ -6,13 +6,17 @@ import sys
 sys.dont_write_bytecode = True
 
 import copy
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import selectors
+import shutil
 import signal
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -26,7 +30,8 @@ SPEC.loader.exec_module(tool)
 APPROVED = tool.Approved("a" * 40, "sha256:" + "b" * 64, "sha256:" + "c" * 64, "1.6.0", "123-1")
 KEY = "MOCK-KEY-NEVER-A-REAL-SECRET"
 OLD, NEW, POSTGRES = "d" * 64, "e" * 64, "f" * 64
-OFF_HASH, ON_HASH = "0" * 64, "1" * 64
+RAW_OFF_HASH, RAW_ON_HASH = "0" * 64, "1" * 64
+OFF_HASH, ON_HASH = "2" * 64, "3" * 64
 WRAPPER = ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
            "--force-recreate", "--wait", "--wait-timeout", "180", "backend"]
 
@@ -60,6 +65,8 @@ class FakeCommands:
         self.runtime_override = {}
         self.render_drift = False
         self.post_render_hash_drift = False
+        self.resolved_true_hash_calls = 0
+        self.label_hash_override = None
         self.post_verify_failure = False
 
     def remaining(self, cap):
@@ -92,7 +99,8 @@ class FakeCommands:
         labels = dict(self.image["Config"]["Labels"])
         labels.update({"com.docker.compose.project": "meet-production",
                        "com.docker.compose.service": "backend",
-                       "com.docker.compose.config-hash": ON_HASH if self.recreated else OFF_HASH})
+                       "com.docker.compose.config-hash": self.label_hash_override or
+                       (ON_HASH if self.recreated else OFF_HASH)})
         if self.recreated:
             labels["com.docker.compose.replace"] = OLD
         record = {"Id": NEW if self.recreated else OLD, "Image": APPROVED.image_id,
@@ -133,8 +141,20 @@ class FakeCommands:
             record = self.postgres() if arguments[2] == POSTGRES else self.backend()
             return json.dumps([record]).encode()
         if arguments[:2] == ["docker", "compose"]:
+            if arguments[-2:] == ["--hash", "backend"] and stdin is not None:
+                model = json.loads(stdin)
+                assert arguments[-4:] == ["-", "config", "--hash", "backend"]
+                assert model["name"] == "meet-production"
+                values = model["services"]["backend"]["environment"]
+                assert values["NONSECRET_ENV_FILE_VALUE"] == "resolved-fixture-value"
+                flag = values["GEOCODER_ENABLED"]
+                if flag == "true":
+                    self.resolved_true_hash_calls += 1
+                    if self.post_render_hash_drift and self.resolved_true_hash_calls > 1:
+                        return ("backend " + "9" * 64 + "\n").encode()
+                return ("backend " + (ON_HASH if flag == "true" else OFF_HASH) + "\n").encode()
             env_path = arguments[arguments.index("--env-file") + 1]
-            if stdin:
+            if stdin is not None:
                 override = json.loads(stdin)
                 assert override == {"services": {"backend": {"env_file": [env_path]}}}
                 assert "config" in arguments
@@ -143,9 +163,7 @@ class FakeCommands:
                 return json.dumps(model).encode()
             if arguments[-2:] == ["--hash", "backend"]:
                 flag = model["services"]["backend"]["environment"]["GEOCODER_ENABLED"]
-                if self.post_render_hash_drift and Path(env_path) == self.fixture.env and flag == "true":
-                    return ("backend " + "9" * 64 + "\n").encode()
-                return ("backend " + (ON_HASH if flag == "true" else OFF_HASH) + "\n").encode()
+                return ("backend " + (RAW_ON_HASH if flag == "true" else RAW_OFF_HASH) + "\n").encode()
         if arguments[:1] == ["bash"]:
             assert Path(arguments[1]) == self.fixture.stage / "production-compose.sh"
             assert extra_env == {"PRODUCTION_ROOT": str(self.fixture.root),
@@ -176,7 +194,8 @@ class ActivationTests(unittest.TestCase):
             path.mkdir(mode=0o700)
         self.base = (f"BACKEND_IMAGE={APPROVED.image}\nBACKEND_REVISION={APPROVED.source}\n"
                      f"BACKEND_VERSION={APPROVED.version}\nLOCATIONIQ_KEY={KEY}\n"
-                     "GEOCODER_ENABLED=false\nTIMEPAD_ENABLED=true\nINGESTION_ENABLED=true\n").encode()
+                     "GEOCODER_ENABLED=false\nTIMEPAD_ENABLED=true\nINGESTION_ENABLED=true\n"
+                     "NONSECRET_ENV_FILE_VALUE=resolved-fixture-value\n").encode()
         self.env = self.root / ".env.production"
         write(self.env, self.base)
         write(self.state / ".deploy.lock", b"")
@@ -226,6 +245,60 @@ class ActivationTests(unittest.TestCase):
         self.assertFalse(self.calls("stop"))
         self.assertFalse(list(self.root.glob(".locationiq-enable-*")))
         self.assertTrue(self.activation.committed)
+
+    def test_hash_uses_resolved_env_file_model_not_raw_hash(self):
+        model, config_hash = self.activation.render(self.env)
+        self.assertEqual(config_hash, OFF_HASH)
+        self.assertNotEqual(config_hash, RAW_OFF_HASH)
+        self.assertEqual(model["services"]["backend"]["environment"]["NONSECRET_ENV_FILE_VALUE"],
+                         "resolved-fixture-value")
+        rendered_hash_calls = [
+            item for item in self.commands.log
+            if isinstance(item[0], list) and item[0][-2:] == ["--hash", "backend"]
+            and item[2] is not None
+        ]
+        self.assertEqual(len(rendered_hash_calls), 1)
+        self.assertEqual(json.loads(rendered_hash_calls[0][2]), model)
+
+    def test_raw_hash_label_mismatch_rejects_before_publication(self):
+        self.commands.label_hash_override = RAW_OFF_HASH
+        self.rejected()
+
+    @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI unavailable; daemon not required")
+    def test_daemonless_env_file_hash_uses_resolved_model(self):
+        self.subprocess.stop()
+        try:
+            try:
+                subprocess.run(["docker", "compose", "version"], check=True,
+                               capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                self.skipTest("Docker Compose CLI unavailable; daemon not required")
+            with tempfile.TemporaryDirectory(dir="/root") as temporary:
+                fixture = Path(temporary)
+                (fixture / "compose.yml").write_text(
+                    "name: meet-production\nservices:\n  backend:\n"
+                    "    image: example.invalid/locationiq-fixture:1\n"
+                    "    env_file: [fixture.env]\n",
+                    encoding="utf-8")
+                (fixture / "fixture.env").write_text(
+                    "NONSECRET_ENV_FILE_VALUE=resolved-fixture-value\n", encoding="utf-8")
+                base = ["docker", "compose", "-p", "meet-production", "--project-directory",
+                        str(fixture), "-f", str(fixture / "compose.yml")]
+                raw = subprocess.run(base + ["config", "--hash", "backend"], check=True,
+                                     capture_output=True, timeout=10).stdout.decode().strip()
+                rendered = subprocess.run(base + ["config", "--format", "json"], check=True,
+                                           capture_output=True, timeout=10).stdout
+                model = json.loads(rendered)
+                self.assertEqual(
+                    model["services"]["backend"]["environment"]["NONSECRET_ENV_FILE_VALUE"],
+                    "resolved-fixture-value")
+                activation = tool.Activation(APPROVED, root=fixture,
+                                             commands=tool.Commands())
+                config_hash = activation.hash_model(model)
+                self.assertRegex(config_hash, r"^[0-9a-f]{64}$")
+                self.assertRegex(raw.split()[-1], r"^[0-9a-f]{64}$")
+        finally:
+            self.subprocess.start()
 
     def test_bad_tuple_formats(self):
         values = list(APPROVED.__dict__.values())
@@ -431,7 +504,7 @@ class BudgetTests(unittest.TestCase):
         selector = Mock()
         selector.__enter__ = Mock(return_value=selector)
         selector.__exit__ = Mock(return_value=False)
-        selector.select.return_value = [(None, None)]
+        selector.select.return_value = [(Mock(fileobj=child.stdout), selectors.EVENT_READ)]
         with patch.dict(os.environ, {"PRODUCTION_ROOT": "/bad", "RUNTIME_BASE_COMPOSE": "/bad",
                                     "DOCKER_HOST": "tcp://remote:2375", "DOCKER_CONTEXT": "remote",
                                     "DOCKER_CONFIG": "/bad",
@@ -461,12 +534,31 @@ class BudgetTests(unittest.TestCase):
     def test_local_python_child_deadline_then_group_reap_no_docker(self):
         commands = tool.Commands()
         with self.assertRaisesRegex(tool.Rejected, "command_deadline"):
-            commands.run([sys.executable, "-c", "import time; time.sleep(30)"], cap=0.05)
+            commands.run([sys.executable, "-c", "import time; time.sleep(30)"],
+                         cap=0.05, stdin=b"x" * tool.LIMIT)
         child = commands.child
         commands.begin_stop()
         commands.reap()
         self.assertIsNotNone(child.returncode)
         self.assertIsNone(commands.child)
+
+    def test_large_stdin_and_stdout_are_drained_concurrently(self):
+        payload = b"x" * tool.LIMIT
+        code = ("import sys; sys.stdout.buffer.write(b'o' * 65536); "
+                "sys.stdout.buffer.flush(); data=sys.stdin.buffer.read(); "
+                "import hashlib; sys.stdout.buffer.write(str(len(data)).encode() + b':' + "
+                "hashlib.sha256(data).hexdigest().encode())")
+        output = tool.Commands().run([sys.executable, "-c", code], stdin=payload, cap=5)
+        self.assertTrue(output.startswith(b"o" * 65536))
+        expected = f"{len(payload)}:{hashlib.sha256(payload).hexdigest()}".encode()
+        self.assertTrue(output.endswith(expected))
+
+    def test_stdin_budget_rejected_before_child_creation(self):
+        commands = tool.Commands()
+        with patch.object(tool.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(tool.Rejected, "command_input_budget"):
+                commands.run(["docker", "compose"], stdin=b"x" * (tool.LIMIT + 1))
+        popen.assert_not_called()
 
     def test_total_deadline_limits_stop_even_if_failure_late(self):
         clock = Mock(return_value=0)
@@ -488,7 +580,8 @@ class BudgetTests(unittest.TestCase):
             selector = Mock()
             selector.__enter__ = Mock(return_value=selector)
             selector.__exit__ = Mock(return_value=False)
-            selector.select.return_value = [] if failure == "deadline" else [(None, None)]
+            selector.select.return_value = [] if failure == "deadline" else [
+                (Mock(fileobj=child.stdout), selectors.EVENT_READ)]
             with self.subTest(failure=failure), \
                     patch.object(tool.subprocess, "Popen", return_value=child), \
                     patch.object(tool.selectors, "DefaultSelector", return_value=selector), \
@@ -504,7 +597,6 @@ class BudgetTests(unittest.TestCase):
             for name in ("enable-test-vps-locationiq.py", "configure-test-vps-locationiq.py",
                          "test_vps_file_trust.py"):
                 write(stage / name, Path(__file__).with_name(name).read_bytes())
-            import subprocess
             environment = dict(os.environ)
             environment.pop("PYTHONDONTWRITEBYTECODE", None)
             result = subprocess.run([sys.executable, str(stage / "enable-test-vps-locationiq.py")],

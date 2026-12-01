@@ -108,6 +108,8 @@ class Commands:
         self.child = None
 
     def run(self, arguments, cap=10, stdin=None, extra_env=None):
+        if stdin is not None and len(stdin) > LIMIT:
+            raise Rejected("command_input_budget")
         end = self.clock() + self.remaining(cap)
         environment = dict(CHILD_ENV)
         if extra_env:
@@ -122,24 +124,44 @@ class Commands:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         output = bytearray()
         try:
-            if stdin is not None:
-                # Fixed render-only override contains just a bounded candidate path.
-                if len(stdin) > 4096:
-                    raise Rejected("render_input_budget")
-                child.stdin.write(stdin)
-                child.stdin.close()
+            input_offset = 0
+            stdout_eof = False
             with selectors.DefaultSelector() as selector:
                 selector.register(child.stdout, selectors.EVENT_READ)
-                while True:
+                if stdin:
+                    # Pump both pipes: Compose may emit its model before reading stdin.
+                    os.set_blocking(child.stdin.fileno(), False)
+                    selector.register(child.stdin, selectors.EVENT_WRITE)
+                elif child.stdin is not None:
+                    child.stdin.close()
+                while not stdout_eof or (stdin and input_offset < len(stdin)):
                     remaining = min(end, self.phase_end) - self.clock()
-                    if remaining <= 0 or not selector.select(remaining):
+                    events = selector.select(remaining) if remaining > 0 else ()
+                    if not events:
                         raise Rejected("command_deadline")
-                    chunk = os.read(child.stdout.fileno(), min(65536, LIMIT + 1 - len(output)))
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                    if len(output) > LIMIT:
-                        raise Rejected("command_budget")
+                    for key, _ in events:
+                        if key.fileobj is child.stdout:
+                            chunk = os.read(child.stdout.fileno(),
+                                            min(65536, LIMIT + 1 - len(output)))
+                            if not chunk:
+                                selector.unregister(child.stdout)
+                                stdout_eof = True
+                            else:
+                                output.extend(chunk)
+                                if len(output) > LIMIT:
+                                    raise Rejected("command_budget")
+                        else:
+                            try:
+                                written = os.write(child.stdin.fileno(),
+                                                   stdin[input_offset:input_offset + 65536])
+                            except BlockingIOError:
+                                continue
+                            if written == 0:
+                                raise Rejected("command_stdin_closed")
+                            input_offset += written
+                            if input_offset == len(stdin):
+                                selector.unregister(child.stdin)
+                                child.stdin.close()
                 if child.wait(timeout=min(self.remaining(cap), max(0.001, end - self.clock()))) != 0:
                     raise Rejected("command_failed")
             # Refuse lingering descendants even after a successful leader.
@@ -264,14 +286,24 @@ class Activation:
             stdin = json.dumps({"services": {"backend": {"env_file": [str(env_path)]}}}).encode()
         return self.commands.run(base + arguments, stdin=stdin)
 
+    def hash_model(self, model):
+        rendered = json.dumps(model, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(rendered) > LIMIT:
+            raise Rejected("render_input_budget")
+        raw_hash = self.commands.run([
+            "docker", "compose", "-p", "meet-production", "--project-directory", str(self.root),
+            "-f", "-", "config", "--hash", "backend"], stdin=rendered).decode().strip()
+        match = re.fullmatch(r"backend ([0-9a-f]{64})", raw_hash)
+        if not match:
+            raise Rejected("invalid_render")
+        return match[1]
+
     def render(self, env_path, candidate=False):
         model = decode(self.compose(env_path, ["config", "--format", "json"], candidate))
-        raw_hash = self.compose(env_path, ["config", "--hash", "backend"], candidate).decode().strip()
-        match = re.fullmatch(r"backend ([0-9a-f]{64})", raw_hash)
-        if (not match or model.get("name") != "meet-production"
+        if (model.get("name") != "meet-production"
                 or model["services"]["backend"]["image"] != self.approved.image):
             raise Rejected("invalid_render")
-        return model, match[1]
+        return model, self.hash_model(model)
 
     def wrapper(self, arguments, cap):
         return self.commands.run(["bash", str(self.stage / "production-compose.sh"), *arguments],
