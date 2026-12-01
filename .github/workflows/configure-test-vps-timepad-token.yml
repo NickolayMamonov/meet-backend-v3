@@ -17,6 +17,10 @@ on:
         description: Approved 40-character source commit for enable-only
         type: string
         required: false
+      expected_tooling_sha:
+        description: Expected 40-character tooling commit for enable-only
+        type: string
+        required: false
       expected_image_digest:
         description: Approved repository image digest for enable-only
         type: string
@@ -60,6 +64,7 @@ jobs:
         env:
           REQUESTED_MODE: ${{ inputs.mode }}
           EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          EXPECTED_TOOLING_SHA: ${{ inputs.expected_tooling_sha }}
           EXPECTED_IMAGE_DIGEST: ${{ inputs.expected_image_digest }}
           EXPECTED_IMAGE_ID: ${{ inputs.expected_image_id }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
@@ -73,10 +78,12 @@ jobs:
           esac
           printf 'mode=%s\n' "$mode" >>"$GITHUB_OUTPUT"
           if [ "$mode" = locationiq-enable-only ]; then
-            for value in "$EXPECTED_SOURCE_SHA" "$EXPECTED_IMAGE_DIGEST" "$EXPECTED_IMAGE_ID" "$EXPECTED_VERSION" "$DEPLOYMENT_RUN_KEY"; do
+            for value in "$EXPECTED_SOURCE_SHA" "$EXPECTED_TOOLING_SHA" "$EXPECTED_IMAGE_DIGEST" "$EXPECTED_IMAGE_ID" "$EXPECTED_VERSION" "$DEPLOYMENT_RUN_KEY"; do
               [ "${#value}" -le 128 ]
             done
             [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$EXPECTED_TOOLING_SHA" =~ ^[0-9a-f]{40}$ ]]
+            [ "$EXPECTED_TOOLING_SHA" = "$GITHUB_SHA" ]
             [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$EXPECTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]

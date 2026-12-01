@@ -58,6 +58,7 @@ require_text 'cancel-in-progress: false' "$workflow"
 require_text "timeout-minutes: \${{ inputs.mode == 'locationiq-enable-only' && 10 || 5 }}" "$workflow"
 require_text 'ref: ${{ github.sha }}' "$workflow"
 require_text 'StrictHostKeyChecking yes' "$workflow"
+require_text 'expected_tooling_sha:' "$workflow"
 
 validation=$(step_block 'Validate requested operation')
 ssh_trust=$(step_block 'Establish strict SSH host trust')
@@ -76,6 +77,7 @@ line_of() {
   grep -n -m1 -F -- "$1" "$WORKFLOW" | cut -d: -f1
 }
 validation_line=$(line_of 'name: Validate requested operation')
+checkout_line=$(line_of 'name: Checkout exact reviewed tooling')
 ssh_line=$(line_of 'name: Establish strict SSH host trust')
 stage_line=$(line_of 'name: Stage selected reviewed helper and shared trust module')
 timepad_line=$(line_of 'name: Probe credential and configure only the token')
@@ -83,6 +85,7 @@ diagnostic_line=$(line_of 'name: Run LocationIQ fixture diagnostic only')
 delivery_line=$(line_of 'name: Configure LocationIQ delivery OFF')
 enable_line=$(line_of 'name: Enable LocationIQ only for approved deployed image')
 [ "$validation_line" -lt "$ssh_line" ] &&
+  [ "$validation_line" -lt "$checkout_line" ] &&
   [ "$validation_line" -lt "$stage_line" ] &&
   [ "$validation_line" -lt "$timepad_line" ] &&
   [ "$validation_line" -lt "$diagnostic_line" ] &&
@@ -92,16 +95,37 @@ enable_line=$(line_of 'name: Enable LocationIQ only for approved deployed image'
 
 validation_run=$(step_run "$validation")
 printf '%s\n' "$validation_run" >"$TMP/validate-mode.sh"
+export EXPECTED_SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
+export EXPECTED_IMAGE_DIGEST=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export EXPECTED_IMAGE_ID=sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+export EXPECTED_VERSION=1.2.3 DEPLOYMENT_RUN_KEY=123-1
 for mode in '' timepad-token locationiq-diagnostic locationiq-delivery-off locationiq-enable-only; do
   output=$TMP/mode-output
   : >"$output"
-  GITHUB_OUTPUT=$output REQUESTED_MODE=$mode \
-    EXPECTED_SOURCE_SHA=0123456789abcdef0123456789abcdef01234567 \
-    EXPECTED_IMAGE_DIGEST=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-    EXPECTED_IMAGE_ID=sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 \
-    EXPECTED_VERSION=1.2.3 DEPLOYMENT_RUN_KEY=123-1 bash "$TMP/validate-mode.sh"
+  if [ "$mode" = locationiq-enable-only ]; then
+    EXPECTED_TOOLING_SHA=abcdef0123456789abcdef0123456789abcdef01 \
+      GITHUB_OUTPUT="$output" GITHUB_SHA=abcdef0123456789abcdef0123456789abcdef01 \
+      REQUESTED_MODE="$mode" bash "$TMP/validate-mode.sh"
+  else
+    env -u EXPECTED_TOOLING_SHA GITHUB_OUTPUT="$output" \
+      GITHUB_SHA=abcdef0123456789abcdef0123456789abcdef01 \
+      REQUESTED_MODE="$mode" bash "$TMP/validate-mode.sh"
+  fi
   grep -Fxq "mode=${mode:-timepad-token}" "$output" || fail "mode was not accepted: $mode"
 done
+export GITHUB_SHA=abcdef0123456789abcdef0123456789abcdef01
+for invalid_tooling_sha in '' bad 0123456789abcdef0123456789abcdef01234567; do
+  : >"$TMP/invalid-tooling-output"
+  if EXPECTED_TOOLING_SHA=$invalid_tooling_sha REQUESTED_MODE=locationiq-enable-only \
+    GITHUB_OUTPUT="$TMP/invalid-tooling-output" bash "$TMP/validate-mode.sh" \
+    >"$TMP/invalid-tooling.stdout" 2>"$TMP/invalid-tooling.stderr"; then
+    fail "missing, malformed, or mismatched tooling SHA accepted"
+  fi
+done
+EXPECTED_TOOLING_SHA=$GITHUB_SHA REQUESTED_MODE=locationiq-enable-only \
+  GITHUB_OUTPUT="$TMP/matching-tooling-output" bash "$TMP/validate-mode.sh"
+grep -Fxq 'mode=locationiq-enable-only' "$TMP/matching-tooling-output" ||
+  fail "matching tooling SHA was rejected when source SHA differs"
 export EXPECTED_SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
 export EXPECTED_IMAGE_DIGEST=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export EXPECTED_IMAGE_ID=sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
@@ -127,7 +151,7 @@ grep -Fq 'unsupported operation mode' "$TMP/invalid.stderr" ||
   fail "invalid mode rejection is not explicit"
 require_text 'mode=${REQUESTED_MODE:-timepad-token}' "$validation_run"
 require_text 'locationiq-enable-only' "$validation_run"
-for input in EXPECTED_SOURCE_SHA EXPECTED_IMAGE_DIGEST EXPECTED_IMAGE_ID EXPECTED_VERSION DEPLOYMENT_RUN_KEY; do
+for input in EXPECTED_SOURCE_SHA EXPECTED_TOOLING_SHA EXPECTED_IMAGE_DIGEST EXPECTED_IMAGE_ID EXPECTED_VERSION DEPLOYMENT_RUN_KEY; do
   require_text "$input" "$validation_run"
 done
 reject_text '${{ inputs.mode }}' "$validation_run"
