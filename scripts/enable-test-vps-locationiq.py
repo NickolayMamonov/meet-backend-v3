@@ -1022,8 +1022,10 @@ def _recovery_model(model):
     if set(service) - allowed:
         raise Rejected("unsupported_backend_model")
     if (service.get("pull_policy") != "never"
-            or service.get("build") is not None and type(service["build"]) is not dict):
+            or "build" in service and service["build"] not in (None, {})):
         raise Rejected("unsupported_backend_image_policy")
+    if "stop_grace_period" in service:
+        raise Rejected("unsupported_backend_stop_grace_period")
     if service.get("depends_on") not in (None, {}, {"postgres": {"condition": "service_healthy"}}):
         raise Rejected("unsupported_backend_dependencies")
     if (service.get("user") != "10001:10001" or service.get("read_only") is not True
@@ -1105,7 +1107,9 @@ def _recovery_model(model):
         options = _recovery_object(options, "unsupported_service_networks")
         if set(options) - {"aliases"}:
             raise Rejected("unsupported_service_networks")
-        aliases = _recovery_list(options.get("aliases", []), "invalid_network_aliases")
+        aliases_value = options.get("aliases", [])
+        aliases = [] if aliases_value is None else _recovery_list(
+            aliases_value, "invalid_network_aliases")
         if (any(not isinstance(alias, str) or not alias for alias in aliases)
                 or len(set(aliases)) != len(aliases)
                 or "backend" in aliases):
@@ -1291,6 +1295,19 @@ def _recovery_hostconfig(record, model, port, memory):
         elif value != expected:
             raise Rejected("host_config_nondefault")
     return host
+
+
+def _recovery_exact_equal(left, right):
+    """Compare decoded JSON while distinguishing booleans from integers."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return (left.keys() == right.keys()
+                and all(_recovery_exact_equal(left[key], right[key]) for key in left))
+    if isinstance(left, list):
+        return (len(left) == len(right)
+                and all(_recovery_exact_equal(a, b) for a, b in zip(left, right)))
+    return left == right
 
 
 def _recovery_config(record, model, image, config_hash, flag, aliases, port):
@@ -1740,6 +1757,7 @@ class StoppedV3Recovery(Activation):
         return candidate
 
     def _consumed_record(self):
+        self.failure_stage = "consumed_record"
         self._time_valid()
         path_fd = directory(self.state)
         record = {
@@ -1817,12 +1835,12 @@ class StoppedV3Recovery(Activation):
         try:
             self.published_state = "unknown"
             os.replace(self.temporary, self.env_path.name, dst_dir_fd=self.parent)
-            self.published_state = "published"
-            self.published = True
             self.temporary = None
             self.witnesses.pop(self.env_path)
             self.remember(self.env_path)
             os.fsync(self.parent)
+            self.published_state = "published"
+            self.published = True
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         self.failure_stage = "published_render"
@@ -1909,15 +1927,11 @@ class StoppedV3Recovery(Activation):
                 or new_env.pop("GEOCODER_ENABLED", None) != "false"
                 or old_env != new_env):
             raise Rejected("runtime_environment_changed")
-        if (old["image"] != new["image"] or old["image_ref"] != new["image_ref"]
-                or old["name"] != new["name"] or old["network_id"] != new["network_id"]
-                or old["host"] != new["host"] or old["mounts"] != new["mounts"]
-                or old["config"] != new["config"] or old["labels"] != new["labels"]
-                or old["network"] != new["network"]
-                or old["working_dir"] != new["working_dir"]
-                or old["config_files"] != new["config_files"]):
+        if any(not _recovery_exact_equal(old[key], new[key]) for key in (
+                "image", "image_ref", "name", "network_id", "host", "mounts",
+                "config", "labels", "network", "working_dir", "config_files")):
             raise Rejected("semantic_configuration_changed")
-        if old["replace"] not in (None, old["id"]) or new["replace"] not in (None, old["id"]):
+        if new["replace"] not in (None, old["id"]):
             raise Rejected("replacement_lineage_mismatch")
 
     def _validate_replacement(self):
@@ -1976,17 +1990,17 @@ class StoppedV3Recovery(Activation):
         return common["id"], record["State"]["Running"] is True, True
 
     def _failure_stop(self, deadline):
+        try:
+            self.commands.reap_by(min(deadline, self.commands.clock() + 2))
+        except BaseException:
+            self.stop = "unknown" if self.published_state != "not_published" else self.stop
+            return
         if (not self.lock_held or self.published_state not in ("published", "unknown")
                 or self.consumed_state == "not_consumed"):
             if self.published_state in ("published", "unknown"):
                 self.stop = "unknown"
             return
         if not isinstance(self.commands, RecoveryCommands):
-            self.stop = "unknown"
-            return
-        try:
-            self.commands.reap_by(min(deadline, self.commands.clock() + 2))
-        except BaseException:
             self.stop = "unknown"
             return
         if deadline - self.commands.clock() < 28:

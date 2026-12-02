@@ -6,6 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import copy
+import fcntl
 from datetime import timedelta
 import hashlib
 import importlib.util
@@ -922,7 +923,8 @@ class RecoveryFixture:
     def __init__(self, *, failure=None, old_ports=None, new_mutation=None,
                  custom_aliases=(), hostname=None, postgres_change_on_up=False,
                  staged_tool_change_on_up=False, receipt_change_on_up=False,
-                 snapshot_change_on_up=False):
+                 snapshot_change_on_up=False, old_mutation=None,
+                 backend_ids_before=None):
         self.temporary = tempfile.TemporaryDirectory(dir="/root")
         self.home = Path(self.temporary.name)
         self.root, self.state, self.runtime, self.stage = [
@@ -961,6 +963,8 @@ class RecoveryFixture:
             write(self.stage / name, Path(__file__).with_name(name).read_bytes())
         self.old_ports = old_ports
         self.new_mutation = new_mutation
+        self.old_mutation = old_mutation
+        self.backend_ids_before = backend_ids_before
         self.custom_aliases = list(custom_aliases)
         self.hostname = hostname
         self.postgres_change_on_up = postgres_change_on_up
@@ -1143,6 +1147,8 @@ class RecoveryFixture:
         }
         if new and self.new_mutation:
             self.new_mutation(record)
+        if not new and self.old_mutation:
+            self.old_mutation(record)
         return record
 
     def postgres_record(self):
@@ -1176,6 +1182,7 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.no_backend_after_up = False
         self.old_only_after_up = False
         self.old_running_after_up = False
+        self.old_inspects = 0
         self.advance_after_inspect = 0
         self.advance_after_reap = 0
         self.advance_after_enumeration = 0
@@ -1234,6 +1241,8 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
                     return b""
                 if self.recreated:
                     return ("\n".join([self.fixture.new_id, *self.extra_backend_ids]) + "\n").encode()
+                if self.fixture.backend_ids_before is not None:
+                    return ("\n".join(self.fixture.backend_ids_before) + "\n").encode()
                 return (self.fixture.old_id + "\n").encode()
         if arguments[:2] == ["docker", "inspect"]:
             cid = arguments[2]
@@ -1244,6 +1253,7 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             if cid == self.fixture.postgres_id:
                 record = self.fixture.postgres_record()
             elif cid == self.fixture.old_id:
+                self.old_inspects += 1
                 record = self.fixture.backend_record(
                     stopped_ports=self.fixture.old_ports)
                 if self.old_running or (self.old_running_after_up and self.recreated):
@@ -1347,6 +1357,26 @@ class RecoveryExecutionTests(unittest.TestCase):
     def test_complete_recovery_preserves_state_and_performs_one_exact_up(self):
         fixture = self.fixture(old_ports={})
         before = fixture.env_path.read_bytes()
+        deployment = fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
+        preserved_paths = {
+            deployment / "terminal.json": (deployment / "terminal.json").read_bytes(),
+            deployment / "config.env.target": (deployment / "config.env.target").read_bytes(),
+            fixture.runtime / "active-compose.yml": (fixture.runtime / "active-compose.yml").read_bytes(),
+            fixture.runtime / "active-runtime.override.yml":
+                (fixture.runtime / "active-runtime.override.yml").read_bytes(),
+            fixture.stage / "production-compose.sh":
+                (fixture.stage / "production-compose.sh").read_bytes(),
+        }
+        deployment = fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
+        preserved_paths = {
+            deployment / "terminal.json": (deployment / "terminal.json").read_bytes(),
+            deployment / "config.env.target": (deployment / "config.env.target").read_bytes(),
+            fixture.runtime / "active-compose.yml": (fixture.runtime / "active-compose.yml").read_bytes(),
+            fixture.runtime / "active-runtime.override.yml":
+                (fixture.runtime / "active-runtime.override.yml").read_bytes(),
+            fixture.stage / "production-compose.sh":
+                (fixture.stage / "production-compose.sh").read_bytes(),
+        }
         result = fixture.recovery.execute()
         self.assertEqual(result["outcome"], "committed")
         self.assertEqual(result["consumed"], "consumed")
@@ -1367,10 +1397,229 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         self.assertEqual(json.loads(record.read_bytes())["old_backend_id"], fixture.old_id)
         self.assertFalse(list(fixture.root.glob(".locationiq-recovery-*")))
+        for path, content in preserved_paths.items():
+            self.assertEqual(path.read_bytes(), content)
+        docker_calls = [call[0] for call in fixture.commands.log
+                        if isinstance(call[0], list) and call[0][:1] == ["docker"]]
+        allowed_docker = {("image", "inspect"), ("compose",), ("ps",), ("inspect",),
+                          ("stop",)}
+        self.assertTrue(all(tuple(call[1:2]) in allowed_docker or
+                            tuple(call[1:3]) in allowed_docker for call in docker_calls),
+                        docker_calls)
+        for call in fixture.commands.log:
+            if isinstance(call[0], list):
+                if call[0][:1] == ["bash"]:
+                    self.assertEqual(call[0][2:], WRAPPER)
+                elif call[0][:1] == ["docker"]:
+                    self.assertNotIn(call[0][1], ("pull", "build", "down", "exec"))
+                    self.assertNotIn(["volume", "rm"], [
+                        call[0][1:3]])
         postgres_calls = [call for call in fixture.commands.log
                           if isinstance(call[0], list) and call[0][:2] == ["docker", "inspect"]
                           and call[0][2] == fixture.postgres_id]
         self.assertGreaterEqual(len(postgres_calls), 2)
+
+    def test_entry_tuple_env_and_consumed_state_rejections_are_prewrite(self):
+        baseline = self.fixture(old_ports={})
+        env = baseline.env_bytes
+        mutations = {
+            "wrong_run_key": {"run_key": "wrong-run"},
+            "wrong_source": {"source": "0" * 40},
+            "wrong_digest": {"digest": "sha256:" + "0" * 64},
+            "wrong_image_id": {"image_id": "sha256:" + "0" * 64},
+            "wrong_version": {"version": "9.9.9"},
+            "wrong_attempt": {"run_attempt": "2"},
+            "wrong_tooling": {"tooling_sha": "z" * 40},
+        }
+        for name, changes in mutations.items():
+            fixture = self.fixture(old_ports={})
+            recovery_args = {
+                "source": tool.RECOVERY_SOURCE, "digest": tool.RECOVERY_DIGEST,
+                "image_id": tool.RECOVERY_IMAGE_ID, "version": tool.RECOVERY_VERSION,
+                "run_key": tool.RECOVERY_RUN_KEY, "tooling_sha": "d" * 40,
+                "run_id": "123456", "run_attempt": "1", "admission": fixture.admission,
+                "root": fixture.root, "state": fixture.state, "runtime": fixture.runtime,
+                "stage": fixture.stage, "commands": fixture.commands,
+            }
+            recovery_args.update(changes)
+            with self.subTest(entry=name), self.assertRaises(tool.Rejected):
+                tool.StoppedV3Recovery(**recovery_args)
+            self.assertEqual(fixture.env_path.read_bytes(), env)
+            self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                                 for call in fixture.commands.log))
+            self.assertFalse((fixture.state / tool.RECOVERY_RECORD).exists())
+
+        env_cases = {
+            "missing_key": env.replace(f"LOCATIONIQ_KEY={KEY}\n".encode(), b""),
+            "duplicate_key": env + f"LOCATIONIQ_KEY={KEY}\n".encode(),
+            "duplicate_flag": env + b"GEOCODER_ENABLED=true\n",
+            "wrong_flag": env.replace(b"GEOCODER_ENABLED=true\n",
+                                      b"GEOCODER_ENABLED=false\n"),
+            "tuple_drift": env.replace(tool.RECOVERY_SOURCE.encode(), b"0" * 40),
+        }
+        for name, raw in env_cases.items():
+            fixture = self.fixture(old_ports={})
+            fixture.env_path.write_bytes(raw)
+            result = fixture.recovery.execute()
+            with self.subTest(environment=name):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["consumed"], "not_consumed")
+                self.assertEqual(result["published"], "not_published")
+                self.assertEqual(fixture.env_path.read_bytes(), raw)
+                self.assertFalse((fixture.state / tool.RECOVERY_RECORD).exists())
+                self.assertFalse(fixture.commands.stopped_ids)
+                self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                                     for call in fixture.commands.log))
+
+    def test_trust_receipt_snapshot_transaction_and_lock_rejections_do_not_mutate(self):
+        mutations = ("uncommitted", "receipt_run_key", "receipt_tuple", "missing_receipt",
+                     "missing_snapshot",
+                     "snapshot_mismatch", "provider_transaction", "smtp_transaction",
+                     "preexisting_record", "unsafe_record_symlink", "lock_contention",
+                     "unsafe_record_directory", "env_mode", "env_symlink", "env_hardlink",
+                     "unsafe_root", "unsafe_relative_path")
+        for name in mutations:
+            fixture = self.fixture(old_ports={})
+            deployment = fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
+            original_env = fixture.env_bytes
+            held_fd = -1
+            try:
+                if name == "uncommitted":
+                    write(deployment / "terminal.json", b'{"schemaVersion":1,"outcome":"failed"}')
+                elif name == "receipt_run_key":
+                    write(deployment / "terminal.json", json.dumps({
+                        "schemaVersion": 1, "outcome": "committed",
+                        "runKey": "wrong-run"}).encode())
+                elif name == "receipt_tuple":
+                    write(deployment / "config.env.target",
+                          fixture.env_bytes.replace(tool.RECOVERY_VERSION.encode(), b"9.9.9"))
+                elif name == "missing_receipt":
+                    (deployment / "config.env.target").unlink()
+                elif name == "missing_snapshot":
+                    (deployment / "config.base-compose.yml").unlink()
+                elif name == "snapshot_mismatch":
+                    write(deployment / "target-runtime.override.yml", b"changed snapshot\n")
+                elif name in ("provider_transaction", "smtp_transaction"):
+                    suffix = ".provider-transaction.current" if name.startswith("provider") \
+                        else ".smtp-transaction.current"
+                    write(fixture.state / suffix, b"pending")
+                elif name == "preexisting_record":
+                    write(fixture.state / tool.RECOVERY_RECORD, b"consumed")
+                elif name == "unsafe_record_symlink":
+                    (fixture.state / tool.RECOVERY_RECORD).symlink_to(fixture.env_path)
+                elif name == "unsafe_record_directory":
+                    (fixture.state / tool.RECOVERY_RECORD).mkdir(mode=0o700)
+                elif name == "lock_contention":
+                    held_fd = os.open(fixture.state / ".deploy.lock", os.O_RDONLY)
+                    tool.fcntl.flock(held_fd, tool.fcntl.LOCK_EX | tool.fcntl.LOCK_NB)
+                elif name == "env_mode":
+                    os.chmod(fixture.env_path, 0o644)
+                elif name == "env_symlink":
+                    fixture.env_path.unlink()
+                    fixture.env_path.symlink_to(fixture.home / "env-target")
+                    write(fixture.home / "env-target", original_env)
+                elif name == "env_hardlink":
+                    fixture.env_path.unlink()
+                    write(fixture.home / "hardlink-target", original_env)
+                    os.link(fixture.home / "hardlink-target", fixture.env_path)
+                elif name == "unsafe_root":
+                    os.chmod(fixture.root, 0o777)
+                if name == "unsafe_relative_path":
+                    relative = tool.StoppedV3Recovery(
+                        source=tool.RECOVERY_SOURCE, digest=tool.RECOVERY_DIGEST,
+                        image_id=tool.RECOVERY_IMAGE_ID, version=tool.RECOVERY_VERSION,
+                        run_key=tool.RECOVERY_RUN_KEY, tooling_sha="d" * 40,
+                        run_id="123456", run_attempt="1", admission=fixture.admission,
+                        root=fixture.root / ".." / fixture.root.name,
+                        state=fixture.state, runtime=fixture.runtime,
+                        stage=fixture.stage, commands=fixture.commands)
+                    result = relative.execute()
+                else:
+                    result = fixture.recovery.execute()
+                with self.subTest(trust=name):
+                    self.assertNotEqual(result["outcome"], "committed")
+                    self.assertNotEqual(result["consumed"], "consumed")
+                    self.assertEqual(result["published"], "not_published")
+                    self.assertFalse(fixture.commands.stopped_ids)
+                    self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                                         for call in fixture.commands.log))
+                    record_path = fixture.state / tool.RECOVERY_RECORD
+                    if name == "preexisting_record":
+                        self.assertEqual(record_path.read_bytes(), b"consumed")
+                    elif name == "unsafe_record_symlink":
+                        self.assertTrue(record_path.is_symlink())
+                        self.assertEqual(record_path.resolve(), fixture.env_path)
+                    elif name == "unsafe_record_directory":
+                        self.assertTrue(record_path.is_dir())
+                    else:
+                        self.assertFalse(record_path.exists())
+                    if name not in ("env_symlink", "env_hardlink"):
+                        self.assertEqual(fixture.env_path.read_bytes(), original_env)
+            finally:
+                if held_fd >= 0:
+                    os.close(held_fd)
+
+    def test_changed_staged_tool_witness_rejects_before_consumption(self):
+        fixture = self.fixture(old_ports={})
+        original_candidate = fixture.recovery._write_candidate
+        def mutate_after_admission():
+            path = fixture.stage / "production-compose.sh"
+            path.write_bytes(path.read_bytes() + b"\n# unreviewed drift\n")
+            return original_candidate()
+        with patch.object(fixture.recovery, "_write_candidate",
+                          side_effect=mutate_after_admission):
+            result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "rejected")
+        self.assertEqual(result["consumed"], "not_consumed")
+        self.assertEqual(result["published"], "not_published")
+        self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+        self.assertFalse((fixture.state / tool.RECOVERY_RECORD).exists())
+        self.assertFalse(fixture.commands.stopped_ids)
+        self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture.commands.log))
+
+    def test_fresh_stopped_admission_id_created_state_and_enumeration_matrix(self):
+        cases = {
+            "missing_id": {"backend_ids_before": []},
+            "wrong_id": {"backend_ids_before": ["b" * 64]},
+            "ambiguous_ids": {"backend_ids_before": ["a" * 64, "b" * 64]},
+            "wrong_created": {"old_mutation": lambda record:
+                              record.update({"Created": "2026-12-01T22:29:00Z"})},
+            "running": {"old_mutation": lambda record: record["State"].update({
+                "Status": "running", "Running": True})},
+            "paused": {"old_mutation": lambda record: record["State"].update({
+                "Status": "paused", "Paused": True})},
+            "restarting": {"old_mutation": lambda record: record["State"].update({
+                "Status": "restarting", "Restarting": True})},
+            "dead": {"old_mutation": lambda record: record["State"].update({"Dead": True})},
+            "changed_between_checks": {"old_mutation": self._mutate_only_recheck(
+                lambda record: record["State"].update({
+                    "Status": "running", "Running": True}))},
+            "wrong_project": {"old_mutation": lambda record: record["Config"]["Labels"].update({
+                "com.docker.compose.project": "foreign"})},
+            "oneoff": {"old_mutation": lambda record: record["Config"]["Labels"].update({
+                "com.docker.compose.oneoff": "True"})},
+        }
+        for name, options in cases.items():
+            fixture = self.fixture(old_ports={}, **options)
+            result = fixture.recovery.execute()
+            with self.subTest(admission=name):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["published"], "not_published")
+                self.assertEqual(result["consumed"], "not_consumed")
+                self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+                self.assertFalse(fixture.commands.stopped_ids)
+                self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                                     for call in fixture.commands.log))
+
+    @staticmethod
+    def _mutate_only_recheck(change):
+        count = [0]
+        def mutate(record):
+            count[0] += 1
+            if count[0] == 2:
+                change(record)
+        return mutate
 
     def test_successful_replay_is_consumed_and_cannot_publish_or_up_again(self):
         fixture = self.fixture(old_ports={})
@@ -1884,6 +2133,10 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertEqual(before["published"], "unknown")
         self.assertEqual(fixture_before.env_path.read_bytes(), fixture_before.env_bytes)
         self.assertTrue((fixture_before.state / tool.RECOVERY_RECORD).exists())
+        self.assertFalse(fixture_before.commands.stopped_ids)
+        self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture_before.commands.log))
+        self.assertFalse(list(fixture_before.root.glob(".locationiq-recovery-*")))
 
         fixture_after = self.fixture(old_ports={})
         def fail_after(*args, **kwargs):
@@ -1895,6 +2148,29 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertIn(b"GEOCODER_ENABLED=false", fixture_after.env_path.read_bytes())
         self.assertNotIn(b"GEOCODER_ENABLED=true", fixture_after.env_path.read_bytes())
         self.assertEqual(fixture_after.commands.stopped_ids, [])
+        self.assertTrue((fixture_after.state / tool.RECOVERY_RECORD).exists())
+        self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture_after.commands.log))
+
+    def test_recovery_parent_directory_fsync_failure_keeps_off_and_retains_record(self):
+        fixture = self.fixture(old_ports={})
+        original_fsync = tool.os.fsync
+        def fail_publication_parent(fd):
+            if fixture.recovery.parent == fd:
+                raise OSError("injected recovery parent-directory fsync failure")
+            return original_fsync(fd)
+        with patch.object(tool.os, "fsync", side_effect=fail_publication_parent):
+            result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["consumed"], "consumed")
+        self.assertEqual(result["published"], "unknown")
+        self.assertEqual(result["stop"], "unknown")
+        self.assertIn(b"GEOCODER_ENABLED=false", fixture.env_path.read_bytes())
+        self.assertNotIn(b"GEOCODER_ENABLED=true", fixture.env_path.read_bytes())
+        self.assertTrue((fixture.state / tool.RECOVERY_RECORD).exists())
+        self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture.commands.log))
+        self.assertEqual(fixture.commands.stopped_ids, [])
 
     def test_postpublication_rerender_preservation_and_cleanup_failures_are_injected(self):
         rerender_fixture = self.fixture(old_ports={})

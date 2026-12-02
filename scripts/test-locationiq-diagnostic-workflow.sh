@@ -302,7 +302,7 @@ require_text 'production-compose.sh' "$cleanup_run"
 require_text "\$STAGE/\$HELPER" "$cleanup_run"
 require_text "\$STAGE/test_vps_file_trust.py" "$cleanup_run"
 require_text 'rmdir --' "$cleanup_run"
-require_text 'timeout 20s ssh' "$cleanup_run"
+require_text 'timeout --signal=TERM --kill-after=2s 20s ssh' "$cleanup_run"
 reject_text 'rm -rf' "$cleanup_run"
 recovery_run=$(step_run "$recovery")
 require_text 'object_pairs_hook=pairs' "$recovery_run"

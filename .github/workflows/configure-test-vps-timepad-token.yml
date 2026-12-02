@@ -515,6 +515,7 @@ jobs:
               grant = json.loads(base64.b64decode(sys.argv[3], validate=True))
               if (value["incident"] != "46757262962-1"
                       or value["run_id"] != sys.argv[2]
+                      or type(value["run_attempt"]) is not int
                       or value["run_attempt"] != 1
                       or value["old_backend_id"] != grant["backend_id"]):
                   raise ValueError("identity")
@@ -539,6 +540,9 @@ jobs:
                       raise ValueError("boolean")
               if value["outcome"] == "committed" and (
                   value["consumed"] != "consumed" or value["published"] != "published"
+                  or value["new_backend_id"] is None
+                  or value["stop"] != "not_attempted"
+                  or value["failure_stage"] != "preservation"
                   or value["geocoder_off"] is not True or value["healthy"] is not True
                   or value["postgres_preserved"] is not True
               ):
@@ -555,7 +559,7 @@ jobs:
             consumed_state=unknown
             published_state=unknown
             stop_status=unknown
-            failure_stage=up_completion_unknown
+            failure_stage=input
           fi
           case "$helper_outcome" in
             committed|rejected|manual_intervention_required|unknown) ;;
@@ -585,15 +589,15 @@ jobs:
           [[ "$STAGE" =~ ^/opt/meet-backend/\.timepad-token-config\.[a-f0-9]{32}$ ]]
           case "$MODE:$HELPER" in
             timepad-token:configure-test-vps-timepad-token.py|locationiq-diagnostic:diagnose-test-vps-locationiq.py|locationiq-delivery-off:configure-test-vps-locationiq.py)
-              timeout 20s ssh -F "$SSH_CONFIG" test-vps \
+              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
                 "rm -f -- '$STAGE/$HELPER' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             locationiq-enable-only:enable-test-vps-locationiq.py)
-              timeout 20s ssh -F "$SSH_CONFIG" test-vps \
+              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
                 "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             locationiq-recover-v3-stopped-off:enable-test-vps-locationiq.py)
-              timeout 20s ssh -F "$SSH_CONFIG" test-vps \
+              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
                 "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             *) echo "unsupported staged tooling selection" >&2; exit 1 ;;
