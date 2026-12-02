@@ -822,6 +822,13 @@ class RecoveryAdmissionTests(unittest.TestCase):
             candidate = dict(host, **{key: value})
             with self.subTest(key=key), self.assertRaises(tool.Rejected):
                 tool._recovery_hostconfig({"HostConfig": candidate}, model, "8080", 536870912)
+        for key, value in (
+                ("Memory", True),
+                ("RestartPolicy", {"Name": "unless-stopped", "MaximumRetryCount": False}),
+                ("Privileged", 0)):
+            candidate = dict(host, **{key: value})
+            with self.subTest(key=key, value=value), self.assertRaises(tool.Rejected):
+                tool._recovery_hostconfig({"HostConfig": candidate}, model, "8080", 536870912)
         old_with_unknown = dict(host, UnknownHostOption={"preserved": True})
         new_with_unknown = dict(old_with_unknown, UnknownHostOption={"preserved": False})
         self.assertEqual(tool._recovery_hostconfig(
@@ -889,6 +896,9 @@ class RecoveryAdmissionTests(unittest.TestCase):
             tool._recovery_mounts({"Mounts": [mounts[0], dict(mounts[0])]}, model)
         with self.assertRaises(tool.Rejected):
             tool._recovery_mounts({}, model)
+        readonly_tmpfs = [dict(mounts[0]), dict(mounts[1], RW=False)]
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_mounts({"Mounts": readonly_tmpfs}, model)
 
     @staticmethod
     def stop_recovery(old_id="a" * 64):
@@ -1890,6 +1900,8 @@ class RecoveryExecutionTests(unittest.TestCase):
             ("mount.Driver", ("Mounts", 0, "Driver"), "foreign"),
             ("mount.Mode", ("Mounts", 0, "Mode"), "rw"),
             ("mount.Propagation", ("Mounts", 0, "Propagation"), "rshared"),
+            ("tmpfs.read-only", ("Mounts", 1, "RW"), False),
+            ("healthcheck.bool-retries", ("Config", "Healthcheck", "Retries"), True),
             ("configured-port", ("HostConfig", "PortBindings"), {}),
             ("runtime-port", ("NetworkSettings", "Ports"),
              {"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}),
@@ -2409,6 +2421,21 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertFalse(any(entry[0] == "failure_step" and
                              entry[1][:4] == ["docker", "stop", "--time", "10"]
                              for entry in below_23.commands.log))
+
+    def test_already_stopped_target_uses_readback_reserve_below_stop_reserve(self):
+        fixture = self.fixture(old_ports={})
+        fixture.commands.fail_up_after_recreate = True
+        fixture.commands.old_only_after_up = True
+        fixture.commands.old_running_after_up = False
+        fixture.commands.advance_after_inspect = 7.001
+
+        result = fixture.recovery.execute()
+
+        self.assertEqual(result["stop"], "observed_stopped")
+        self.assertEqual(fixture.commands.stopped_ids, [])
+        self.assertTrue(any(entry[0] == "failure_step" and
+                            entry[1][:2] == ["docker", "inspect"]
+                            for entry in fixture.commands.log))
 
     def test_failure_step_cap_includes_child_group_termination_and_reap(self):
         now = [50.0]

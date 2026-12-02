@@ -1241,7 +1241,8 @@ def _recovery_mounts(record, model):
             if (mount.get("Type") != "volume" or mount.get("Name") != "meet-production_uploads_data"
                     or mount.get("RW") is not True):
                 raise Rejected("uploads_mount_contract")
-        elif destination == "/tmp" and mount.get("Type") == "tmpfs":
+        elif (destination == "/tmp" and mount.get("Type") == "tmpfs"
+              and mount.get("RW") is True):
             pass
         else:
             raise Rejected("unexpected_mount")
@@ -1268,15 +1269,20 @@ def _recovery_hostconfig(record, model, port, memory):
         raise Rejected("missing_host_config_field")
     backend = model["services"]["backend"]
     log = backend["logging"]
-    if (host["ReadonlyRootfs"] is not True or host["Init"] is not True
-            or host["CapDrop"] != ["ALL"] or host["SecurityOpt"] != ["no-new-privileges:true"]
-            or host["Tmpfs"] != {"/tmp": ""} or host["Memory"] != memory
-            or host["RestartPolicy"] != {"Name": "unless-stopped", "MaximumRetryCount": 0}
-            or host["LogConfig"] != {"Type": "local", "Config": log["options"]}
-            or host["NetworkMode"] != RECOVERY_NETWORK
-            or host["PortBindings"] != {
+    if (not _recovery_exact_equal(host["ReadonlyRootfs"], True)
+            or not _recovery_exact_equal(host["Init"], True)
+            or not _recovery_exact_equal(host["CapDrop"], ["ALL"])
+            or not _recovery_exact_equal(host["SecurityOpt"], ["no-new-privileges:true"])
+            or not _recovery_exact_equal(host["Tmpfs"], {"/tmp": ""})
+            or not _recovery_exact_equal(host["Memory"], memory)
+            or not _recovery_exact_equal(
+                host["RestartPolicy"], {"Name": "unless-stopped", "MaximumRetryCount": 0})
+            or not _recovery_exact_equal(
+                host["LogConfig"], {"Type": "local", "Config": log["options"]})
+            or not _recovery_exact_equal(host["NetworkMode"], RECOVERY_NETWORK)
+            or not _recovery_exact_equal(host["PortBindings"], {
                 "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}],
-            }):
+            })):
         raise Rejected("host_config_contract")
     defaults = {
         "Privileged": False, "PublishAllPorts": False,
@@ -1290,9 +1296,9 @@ def _recovery_hostconfig(record, model, port, memory):
     for key, expected in defaults.items():
         value = host[key]
         if isinstance(expected, tuple):
-            if value not in expected:
+            if not any(_recovery_exact_equal(value, option) for option in expected):
                 raise Rejected("host_config_nondefault")
-        elif value != expected:
+        elif not _recovery_exact_equal(value, expected):
             raise Rejected("host_config_nondefault")
     return host
 
@@ -1343,11 +1349,11 @@ def _recovery_config(record, model, image, config_hash, flag, aliases, port):
     expected_healthcheck = _recovery_healthcheck(service, image_config)
     if "StartInterval" not in expected_healthcheck:
         actual_interval = actual_healthcheck.get("StartInterval", 0)
-        if actual_interval != 0:
+        if type(actual_interval) is not int or actual_interval != 0:
             raise Rejected("runtime_healthcheck_contract")
         actual_healthcheck = dict(actual_healthcheck)
         actual_healthcheck.pop("StartInterval", None)
-    if actual_healthcheck != expected_healthcheck:
+    if not _recovery_exact_equal(actual_healthcheck, expected_healthcheck):
         raise Rejected("runtime_healthcheck_contract")
     if config.get("ExposedPorts") != _recovery_expected_exposed(service, image_config, port):
         raise Rejected("runtime_exposed_ports")
@@ -2024,9 +2030,6 @@ class StoppedV3Recovery(Activation):
             discovery_wall = datetime.now(timezone.utc)
             discovery_mono = self.commands.clock()
             record = one_record(raw)
-            if deadline - self.commands.clock() < 23:
-                self.stop = "unknown"
-                return
             target, running, ambiguous = self._stop_target(
                 [cid], record, discovery_wall=discovery_wall, discovery_mono=discovery_mono)
             self.new_id = target if target != self.old_id else None
