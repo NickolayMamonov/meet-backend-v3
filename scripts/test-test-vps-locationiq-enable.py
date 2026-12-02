@@ -637,6 +637,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
             ("incident", "other"),
             ("failure_evidence_sha256", "0" * 64),
             ("backend_id", "not-an-id"),
+            ("backend_id", "a" * 64 + "\n../../state"),
             ("created_at", "2026-12-01T22:00:00Z"),
             ("admitted_at", "2026-12-02T07:40:00Z"),
             ("expires_at", "2026-12-02T08:20:00Z"),
@@ -1484,6 +1485,9 @@ class RecoveryExecutionTests(unittest.TestCase):
             "wrong_version": {"version": "9.9.9"},
             "wrong_attempt": {"run_attempt": "2"},
             "wrong_tooling": {"tooling_sha": "z" * 40},
+            "wrong_run_id": {"run_id": "not-a-run-id"},
+            "boolean_attempt": {"run_attempt": True},
+            "floating_attempt": {"run_attempt": 1.0},
         }
         for name, changes in mutations.items():
             fixture = self.fixture(old_ports={})
@@ -1531,7 +1535,7 @@ class RecoveryExecutionTests(unittest.TestCase):
                      "snapshot_mismatch", "provider_transaction", "smtp_transaction",
                      "preexisting_record", "unsafe_record_symlink", "lock_contention",
                      "unsafe_record_directory", "env_mode", "env_symlink", "env_hardlink",
-                     "unsafe_root", "unsafe_relative_path")
+                     "env_owner", "unsafe_root", "unsafe_relative_path", "acl_rejected")
         for name in mutations:
             fixture = self.fixture(old_ports={})
             deployment = fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
@@ -1576,8 +1580,18 @@ class RecoveryExecutionTests(unittest.TestCase):
                     fixture.env_path.unlink()
                     write(fixture.home / "hardlink-target", original_env)
                     os.link(fixture.home / "hardlink-target", fixture.env_path)
+                elif name == "env_owner":
+                    os.chown(fixture.env_path, 65534, 65534)
                 elif name == "unsafe_root":
                     os.chmod(fixture.root, 0o777)
+                elif name == "acl_rejected":
+                    with patch.object(tool, "no_acl",
+                                      side_effect=tool.Rejected("unsafe_acl")):
+                        result = fixture.recovery.execute()
+                    self.assertNotEqual(result["outcome"], "committed")
+                    self.assertEqual(fixture.env_path.read_bytes(), original_env)
+                    self.assertFalse((fixture.state / tool.RECOVERY_RECORD).exists())
+                    continue
                 if name == "unsafe_relative_path":
                     relative = tool.StoppedV3Recovery(
                         source=tool.RECOVERY_SOURCE, digest=tool.RECOVERY_DIGEST,
@@ -1607,7 +1621,7 @@ class RecoveryExecutionTests(unittest.TestCase):
                         self.assertTrue(record_path.is_dir())
                     else:
                         self.assertFalse(record_path.exists())
-                    if name not in ("env_symlink", "env_hardlink"):
+                    if name not in ("env_symlink", "env_hardlink", "env_owner"):
                         self.assertEqual(fixture.env_path.read_bytes(), original_env)
             finally:
                 if held_fd >= 0:
@@ -1631,6 +1645,34 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertFalse(fixture.commands.stopped_ids)
         self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
                              for call in fixture.commands.log))
+
+    def test_receipt_and_snapshot_witness_drift_rejects_before_consumption(self):
+        for label in ("terminal_receipt", "config_receipt", "active_compose",
+                      "runtime_override"):
+            fixture = self.fixture(old_ports={})
+            deployment = fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
+            targets = {
+                "terminal_receipt": deployment / "terminal.json",
+                "config_receipt": deployment / "config.env.target",
+                "active_compose": fixture.runtime / "active-compose.yml",
+                "runtime_override": fixture.runtime / "active-runtime.override.yml",
+            }
+            target = targets[label]
+            original = fixture.recovery._write_candidate
+            def mutate_then_write(path=target, write_candidate=original):
+                path.write_bytes(path.read_bytes() + b"\n# raced witness\n")
+                return write_candidate()
+            with patch.object(fixture.recovery, "_write_candidate",
+                              side_effect=mutate_then_write):
+                result = fixture.recovery.execute()
+            with self.subTest(witness=label):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["consumed"], "not_consumed")
+                self.assertEqual(result["published"], "not_published")
+                self.assertFalse(fixture.commands.stopped_ids)
+                self.assertFalse(any(isinstance(call[0], list)
+                                     and call[0][:1] == ["bash"]
+                                     for call in fixture.commands.log))
 
     def test_fresh_stopped_admission_id_created_state_and_enumeration_matrix(self):
         cases = {
