@@ -1177,6 +1177,11 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.clock_offset = 0.0
         self.failure_inspects = 0
         self.failures = {}
+        self.extra_backend_ids = []
+        self.enumeration_error = False
+        self.staged_read_count = 0
+        self.post_render_hash_drift = False
+        self.off_hash_calls = 0
         self.new_created = "2026-12-02T08:00:00.000000Z"
         super().__init__(clock=lambda: time.monotonic() + self.clock_offset)
 
@@ -1194,6 +1199,10 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             if arguments[-2:] == ["--hash", "backend"]:
                 model = json.loads(stdin)
                 flag = model["services"]["backend"]["environment"]["GEOCODER_ENABLED"]
+                if flag == "false":
+                    self.off_hash_calls += 1
+                    if self.post_render_hash_drift and self.off_hash_calls > 1:
+                        return ("backend " + "9" * 64 + "\n").encode()
                 return ("backend " + (ON_HASH if flag == "true" else OFF_HASH) + "\n").encode()
             env_path = arguments[arguments.index("--env-file") + 1]
             return json.dumps(self.fixture.model(env_path)).encode()
@@ -1201,12 +1210,14 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             if "label=com.docker.compose.service=postgres" in arguments:
                 return (self.fixture.postgres_id + "\n").encode()
             if "label=com.docker.compose.service=backend" in arguments:
+                if self.enumeration_error:
+                    raise tool.Rejected("backend_enumeration_timeout")
                 if self.no_backend_after_up and self.recreated:
                     return b""
                 if self.stopped_ids:
                     return b""
                 if self.recreated:
-                    return (self.fixture.new_id + "\n").encode()
+                    return ("\n".join([self.fixture.new_id, *self.extra_backend_ids]) + "\n").encode()
                 return (self.fixture.old_id + "\n").encode()
         if arguments[:2] == ["docker", "inspect"]:
             cid = arguments[2]
@@ -1751,6 +1762,135 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertEqual(len([item for item in readback_timeout.commands.log
                               if isinstance(item[0], list) and item[0][:4] ==
                               ["docker", "stop", "--time", "10"]]), 1)
+
+    def test_candidate_write_and_fsync_fail_before_consumption_without_service_mutation(self):
+        for fail_at in ("write", "fsync"):
+            with self.subTest(fail_at=fail_at):
+                fixture = self.fixture(old_ports={})
+                recovery = fixture.recovery
+                original_fsync = tool.os.fsync
+                if fail_at == "write":
+                    class FailedStream:
+                        def __enter__(self):
+                            return self
+                        def __exit__(self, *args):
+                            pass
+                        def write(self, _):
+                            raise OSError("injected candidate write failure")
+                        def flush(self):
+                            pass
+                    with patch.object(tool.os, "fdopen", return_value=FailedStream()):
+                        result = recovery.execute()
+                else:
+                    calls = 0
+                    def fail_candidate_fsync(fd):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            raise OSError("injected candidate fsync failure")
+                        return original_fsync(fd)
+                    with patch.object(tool.os, "fsync", side_effect=fail_candidate_fsync):
+                        result = recovery.execute()
+                self.assertEqual(result["consumed"], "not_consumed")
+                self.assertEqual(result["published"], "not_published")
+                self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+                self.assertFalse((fixture.state / tool.RECOVERY_RECORD).exists())
+                self.assertFalse(fixture.commands.stopped_ids)
+                self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                                     for call in fixture.commands.log))
+
+    def test_consumed_record_write_and_fsync_failures_are_once_only_and_never_publish(self):
+        for fail_at in ("record_write", "record_fsync"):
+            with self.subTest(fail_at=fail_at):
+                fixture = self.fixture(old_ports={})
+                real_write, real_fsync = tool.os.write, tool.os.fsync
+                if fail_at == "record_write":
+                    fired = False
+                    def fail_record_write(fd, data):
+                        nonlocal fired
+                        if not fired and os.fstat(fd).st_nlink == 1:
+                            fired = True
+                            raise OSError("injected consumed record write failure")
+                        return real_write(fd, data)
+                    patcher = patch.object(tool.os, "write", side_effect=fail_record_write)
+                else:
+                    calls = 0
+                    def fail_record_fsync(fd):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 2:
+                            raise OSError("injected consumed record fsync failure")
+                        return real_fsync(fd)
+                    patcher = patch.object(tool.os, "fsync", side_effect=fail_record_fsync)
+                with patcher:
+                    result = fixture.recovery.execute()
+                self.assertIn(result["consumed"], ("unknown", "consumed"))
+                self.assertNotEqual(result["published"], "published")
+                self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+                self.assertTrue((fixture.state / tool.RECOVERY_RECORD).exists())
+                self.assertFalse(fixture.commands.stopped_ids)
+                self.assertEqual(sum(call[0] == "failure_step" for call in fixture.commands.log), 0)
+
+    def test_rename_before_and_after_failure_classification_never_restores_on(self):
+        fixture_before = self.fixture(old_ports={})
+        original_replace = tool.os.replace
+        def fail_before(*args, **kwargs):
+            raise OSError("rename failed before publication")
+        with patch.object(tool.os, "replace", side_effect=fail_before):
+            before = fixture_before.recovery.execute()
+        self.assertEqual(before["published"], "unknown")
+        self.assertEqual(fixture_before.env_path.read_bytes(), fixture_before.env_bytes)
+        self.assertTrue((fixture_before.state / tool.RECOVERY_RECORD).exists())
+
+        fixture_after = self.fixture(old_ports={})
+        def fail_after(*args, **kwargs):
+            original_replace(*args, **kwargs)
+            raise OSError("rename bookkeeping uncertain")
+        with patch.object(tool.os, "replace", side_effect=fail_after):
+            after = fixture_after.recovery.execute()
+        self.assertEqual(after["published"], "unknown")
+        self.assertIn(b"GEOCODER_ENABLED=false", fixture_after.env_path.read_bytes())
+        self.assertNotIn(b"GEOCODER_ENABLED=true", fixture_after.env_path.read_bytes())
+        self.assertEqual(fixture_after.commands.stopped_ids, [])
+
+    def test_postpublication_rerender_preservation_and_cleanup_failures_are_injected(self):
+        rerender_fixture = self.fixture(old_ports={})
+        rerender_fixture.commands.post_render_hash_drift = True
+        rerendered = rerender_fixture.recovery.execute()
+        self.assertEqual(rerendered["failure_stage"], "published_render")
+        self.assertEqual(rerender_fixture.commands.stopped_ids, [])
+
+        preservation_fixture = self.fixture(old_ports={})
+        preservation_fixture.commands.fixture.postgres_change_on_up = True
+        preserved = preservation_fixture.recovery.execute()
+        self.assertEqual(preserved["failure_stage"], "preservation")
+        self.assertEqual(preservation_fixture.commands.stopped_ids, [preservation_fixture.new_id])
+
+        cleanup_fixture = self.fixture(old_ports={})
+        cleanup_fixture.staged_tool_change_on_up = True
+        cleanup = cleanup_fixture.recovery.execute()
+        self.assertEqual(cleanup["outcome"], "manual_intervention_required")
+        self.assertEqual(cleanup_fixture.commands.stopped_ids, [cleanup_fixture.new_id])
+
+    def test_ambiguous_enumeration_and_lost_lock_never_stop_replacement(self):
+        ambiguous = self.fixture(old_ports={})
+        ambiguous.commands.fail_up_after_recreate = True
+        ambiguous.commands.extra_backend_ids = ["e" * 64]
+        result = ambiguous.recovery.execute()
+        self.assertNotEqual(result["outcome"], "committed")
+        self.assertEqual(ambiguous.commands.stopped_ids, [])
+
+        lost = self.fixture(old_ports={})
+        lost.commands.fail_up_after_recreate = True
+        recovery_fail = lost.recovery.fail
+        def fail_after_lock_loss():
+            lost.recovery.lock_held = False
+            recovery_fail()
+        with patch.object(lost.recovery, "fail", side_effect=fail_after_lock_loss):
+            result = lost.recovery.execute()
+        self.assertIn(result["stop"], ("not_attempted", "unknown"))
+        self.assertNotEqual(result["outcome"], "committed")
+        self.assertEqual(lost.commands.stopped_ids, [])
 
     def test_main_never_prints_exception_or_key_material(self):
         import contextlib
