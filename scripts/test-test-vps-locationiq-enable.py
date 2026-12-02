@@ -1180,6 +1180,7 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.extra_backend_ids = []
         self.enumeration_error = False
         self.staged_read_count = 0
+        self.old_running = False
         self.post_render_hash_drift = False
         self.off_hash_calls = 0
         self.new_created = "2026-12-02T08:00:00.000000Z"
@@ -1228,6 +1229,15 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             elif cid == self.fixture.old_id:
                 record = self.fixture.backend_record(
                     stopped_ports=self.fixture.old_ports)
+                if self.old_running:
+                    record["State"].update({
+                        "Status": "running", "Running": True, "Health": {"Status": "healthy"},
+                    })
+                if cid in self.stopped_ids:
+                    record["State"].update({
+                        "Status": "exited", "Running": False, "Paused": False,
+                        "Restarting": False, "Dead": False,
+                    })
             else:
                 record = self.fixture.backend_record(new=True)
                 if cid in self.stopped_ids:
@@ -1891,6 +1901,22 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertIn(result["stop"], ("not_attempted", "unknown"))
         self.assertNotEqual(result["outcome"], "committed")
         self.assertEqual(lost.commands.stopped_ids, [])
+
+    def test_published_old_id_stop_is_exactly_once_only_when_running(self):
+        fixture = self.fixture(old_ports={})
+        recovery = fixture.recovery
+        recovery._load_admission()
+        recovery.lock_held = True
+        recovery.published_state = "published"
+        recovery.consumed_state = "consumed"
+        fixture.commands.old_running = True
+        recovery.fail()
+        stops = [item[1] for item in fixture.commands.log
+                 if item[0] == "failure_step"
+                 and item[1][:4] == ["docker", "stop", "--time", "10"]]
+        self.assertEqual(stops, [["docker", "stop", "--time", "10", fixture.old_id]])
+        self.assertEqual(fixture.commands.stopped_ids, [fixture.old_id])
+        self.assertEqual(recovery.stop, "verified_stopped")
 
     def test_main_never_prints_exception_or_key_material(self):
         import contextlib
