@@ -13,6 +13,7 @@ on:
           - locationiq-diagnostic
           - locationiq-delivery-off
           - locationiq-enable-only
+          - locationiq-recover-v3-stopped-off
       expected_source_sha:
         description: Approved 40-character source commit for enable-only
         type: string
@@ -37,6 +38,10 @@ on:
         description: Approved deployment run ID and attempt (run-attempt)
         type: string
         required: false
+      recovery_admission:
+        description: Short-lived incident admission JSON for stopped-v3 recovery only
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
   configure:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.mode == 'locationiq-enable-only' && 10 || 5 }}
+    timeout-minutes: ${{ (inputs.mode == 'locationiq-enable-only' || inputs.mode == 'locationiq-recover-v3-stopped-off') && 10 || 5 }}
     concurrency:
       group: test-vps-deploy-${{ github.repository }}
       cancel-in-progress: false
@@ -69,15 +74,17 @@ jobs:
           EXPECTED_IMAGE_ID: ${{ inputs.expected_image_id }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           DEPLOYMENT_RUN_KEY: ${{ inputs.deployment_run_key }}
+          RECOVERY_ADMISSION: ${{ inputs.recovery_admission }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mode=${REQUESTED_MODE:-timepad-token}
           case "$mode" in
-            timepad-token|locationiq-diagnostic|locationiq-delivery-off|locationiq-enable-only) ;;
+            timepad-token|locationiq-diagnostic|locationiq-delivery-off|locationiq-enable-only|locationiq-recover-v3-stopped-off) ;;
             *) echo "unsupported operation mode" >&2; exit 1 ;;
           esac
           printf 'mode=%s\n' "$mode" >>"$GITHUB_OUTPUT"
-          if [ "$mode" = locationiq-enable-only ]; then
+          if [ "$mode" = locationiq-enable-only ] || [ "$mode" = locationiq-recover-v3-stopped-off ]; then
             for value in "$EXPECTED_SOURCE_SHA" "$EXPECTED_TOOLING_SHA" "$EXPECTED_IMAGE_DIGEST" "$EXPECTED_IMAGE_ID" "$EXPECTED_VERSION" "$DEPLOYMENT_RUN_KEY"; do
               [ "${#value}" -le 128 ]
             done
@@ -88,6 +95,8 @@ jobs:
             [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$EXPECTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
             [[ "$DEPLOYMENT_RUN_KEY" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
+          fi
+          if [ "$mode" = locationiq-enable-only ]; then
             {
               printf 'expected_source_sha=%s\n' "$EXPECTED_SOURCE_SHA"
               printf 'expected_image_digest=%s\n' "$EXPECTED_IMAGE_DIGEST"
@@ -95,6 +104,80 @@ jobs:
               printf 'expected_version=%s\n' "$EXPECTED_VERSION"
               printf 'deployment_run_key=%s\n' "$DEPLOYMENT_RUN_KEY"
             } >>"$GITHUB_OUTPUT"
+          elif [ "$mode" = locationiq-recover-v3-stopped-off ]; then
+            [ "$EXPECTED_SOURCE_SHA" = 268007f1777eeafa9779fdcada3bffabbb9e5774 ]
+            [ "$EXPECTED_TOOLING_SHA" = "$GITHUB_SHA" ]
+            [ "$EXPECTED_IMAGE_DIGEST" = sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb ]
+            [ "$EXPECTED_IMAGE_ID" = sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb ]
+            [ "$EXPECTED_VERSION" = 1.7.1 ]
+            [ "$DEPLOYMENT_RUN_KEY" = 46196561585-1 ]
+            [ "$GITHUB_RUN_ATTEMPT" = 1 ]
+            [ "${#RECOVERY_ADMISSION}" -le 2048 ] && [ -n "$RECOVERY_ADMISSION" ]
+            compact=$(python3 - <<'PY_ADMISSION'
+          import base64
+          from datetime import datetime, timezone
+          import json
+          import os
+          import re
+
+          expected = {
+              "incident", "failure_evidence_sha256", "backend_id",
+              "created_at", "admitted_at", "expires_at",
+          }
+          def pairs(items):
+              result = {}
+              for key, value in items:
+                  if key in result:
+                      raise ValueError("duplicate key")
+                  result[key] = value
+              return result
+          def timestamp(value, pattern):
+              if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                  raise ValueError("timestamp")
+              return datetime.fromisoformat(value[:-1] + "+00:00")
+          raw = os.environ["RECOVERY_ADMISSION"]
+          encoded = raw.encode("utf-8")
+          if not 0 < len(encoded) <= 2048 or any(byte > 127 for byte in encoded):
+              raise ValueError("budget/encoding")
+          value = json.loads(raw, object_pairs_hook=pairs)
+          if type(value) is not dict or set(value) != expected:
+              raise ValueError("shape")
+          if (value["incident"] != "46757262962-1"
+                  or value["failure_evidence_sha256"] !=
+                  "3aeb3a32833962381c392925d8a2a098bacbd020db4f9025a3d163869dda3c40"
+                  or not isinstance(value["backend_id"], str)
+                  or not re.fullmatch(r"[0-9a-f]{64}", value["backend_id"])):
+              raise ValueError("identity")
+          created = timestamp(value["created_at"],
+                              r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
+          admitted = timestamp(value["admitted_at"], r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+          expires = timestamp(value["expires_at"], r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+          if created.tzinfo != timezone.utc:
+              raise ValueError("timezone")
+          start = datetime(2026, 12, 1, 22, 12, 33, tzinfo=timezone.utc)
+          end = datetime(2026, 12, 1, 22, 47, 12, tzinfo=timezone.utc)
+          now = datetime.now(timezone.utc)
+          if not start <= created <= end or not admitted <= now <= expires:
+              raise ValueError("stale admission")
+          if expires <= admitted or (expires - admitted).total_seconds() > 900:
+              raise ValueError("window")
+          compact = json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+          print(base64.b64encode(compact.encode("ascii")).decode("ascii"))
+          PY_ADMISSION
+            )
+            [[ "$EXPECTED_TOOLING_SHA" =~ ^[0-9a-f]{40}$ ]]
+            {
+              printf 'expected_source_sha=%s\n' "$EXPECTED_SOURCE_SHA"
+              printf 'expected_tooling_sha=%s\n' "$EXPECTED_TOOLING_SHA"
+              printf 'expected_image_digest=%s\n' "$EXPECTED_IMAGE_DIGEST"
+              printf 'expected_image_id=%s\n' "$EXPECTED_IMAGE_ID"
+              printf 'expected_version=%s\n' "$EXPECTED_VERSION"
+              printf 'deployment_run_key=%s\n' "$DEPLOYMENT_RUN_KEY"
+              printf 'recovery_admission_b64=%s\n' "$compact"
+            } >>"$GITHUB_OUTPUT"
+          elif [ -n "$RECOVERY_ADMISSION" ]; then
+            echo "recovery_admission is only valid for stopped-v3 recovery" >&2
+            exit 1
           fi
 
       - name: Checkout exact reviewed tooling
@@ -104,7 +187,7 @@ jobs:
           fetch-depth: 1
 
       - name: Establish strict SSH host trust
-        if: steps.operation.outputs.mode == 'timepad-token' || steps.operation.outputs.mode == 'locationiq-diagnostic' || steps.operation.outputs.mode == 'locationiq-delivery-off' || steps.operation.outputs.mode == 'locationiq-enable-only'
+        if: steps.operation.outputs.mode == 'timepad-token' || steps.operation.outputs.mode == 'locationiq-diagnostic' || steps.operation.outputs.mode == 'locationiq-delivery-off' || steps.operation.outputs.mode == 'locationiq-enable-only' || steps.operation.outputs.mode == 'locationiq-recover-v3-stopped-off'
         shell: bash
         env:
           SSH_PRIVATE_KEY: ${{ secrets.TEST_VPS_SSH_PRIVATE_KEY }}
@@ -152,7 +235,7 @@ jobs:
 
       - name: Stage selected reviewed helper and shared trust module
         id: stage
-        if: steps.operation.outputs.mode == 'timepad-token' || steps.operation.outputs.mode == 'locationiq-diagnostic' || steps.operation.outputs.mode == 'locationiq-delivery-off' || steps.operation.outputs.mode == 'locationiq-enable-only'
+        if: steps.operation.outputs.mode == 'timepad-token' || steps.operation.outputs.mode == 'locationiq-diagnostic' || steps.operation.outputs.mode == 'locationiq-delivery-off' || steps.operation.outputs.mode == 'locationiq-enable-only' || steps.operation.outputs.mode == 'locationiq-recover-v3-stopped-off'
         shell: bash
         env:
           MODE: ${{ steps.operation.outputs.mode }}
@@ -172,6 +255,10 @@ jobs:
               helper=configure-test-vps-locationiq.py
               ;;
             locationiq-enable-only)
+              script=scripts/enable-test-vps-locationiq.py
+              helper=enable-test-vps-locationiq.py
+              ;;
+            locationiq-recover-v3-stopped-off)
               script=scripts/enable-test-vps-locationiq.py
               helper=enable-test-vps-locationiq.py
               ;;
@@ -221,7 +308,7 @@ jobs:
               "cd '$candidate_stage'; printf '%s  %s\n' '$checksum' '$target' | sha256sum --status -c -"
           }
           stage_file "$script" "$helper"
-          if [ "$MODE" = locationiq-enable-only ]; then
+          if [ "$MODE" = locationiq-enable-only ] || [ "$MODE" = locationiq-recover-v3-stopped-off ]; then
             stage_file scripts/configure-test-vps-locationiq.py configure-test-vps-locationiq.py
             stage_file scripts/production-compose.sh production-compose.sh
           fi
@@ -355,6 +442,136 @@ jobs:
             exit 1
           fi
 
+      - name: Recover stopped v3 backend with LocationIQ OFF
+        id: recovery
+        if: steps.operation.outputs.mode == 'locationiq-recover-v3-stopped-off'
+        shell: bash
+        env:
+          STAGE: ${{ steps.stage.outputs.stage }}
+          SOURCE_SHA: ${{ steps.operation.outputs.expected_source_sha }}
+          TOOLING_SHA: ${{ steps.operation.outputs.expected_tooling_sha }}
+          IMAGE_DIGEST: ${{ steps.operation.outputs.expected_image_digest }}
+          IMAGE_ID: ${{ steps.operation.outputs.expected_image_id }}
+          VERSION: ${{ steps.operation.outputs.expected_version }}
+          DEPLOYMENT_RUN_KEY: ${{ steps.operation.outputs.deployment_run_key }}
+          RECOVERY_ADMISSION_B64: ${{ steps.operation.outputs.recovery_admission_b64 }}
+          RECOVERY_RUN_ID: ${{ github.run_id }}
+          RECOVERY_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set +x
+          set -euo pipefail
+          [[ "$STAGE" =~ ^/opt/meet-backend/\.timepad-token-config\.[a-f0-9]{32}$ ]]
+          [[ "$SOURCE_SHA" = 268007f1777eeafa9779fdcada3bffabbb9e5774 ]]
+          [[ "$TOOLING_SHA" = "$GITHUB_SHA" && "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMAGE_DIGEST" = sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb ]]
+          [[ "$IMAGE_ID" = sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb ]]
+          [[ "$VERSION" = 1.7.1 && "$DEPLOYMENT_RUN_KEY" = 46196561585-1 ]]
+          [[ "$RECOVERY_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$RECOVERY_RUN_ATTEMPT" = 1 ]]
+          [[ "$RECOVERY_ADMISSION_B64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          umask 077
+          result_file=$(mktemp "$RUNNER_TEMP/locationiq-recovery-result.XXXXXX")
+          error_file=$(mktemp "$RUNNER_TEMP/locationiq-recovery-error.XXXXXX")
+          trap 'rm -f -- "$result_file" "$error_file"' EXIT
+          ssh_status=0
+          (
+            ulimit -f 8
+            printf '%s' "$RECOVERY_ADMISSION_B64" | base64 --decode |
+              timeout --signal=TERM --kill-after=2s 350s ssh -F "$SSH_CONFIG" test-vps \
+                "cd '$STAGE' && ulimit -c 0 && export PYTHONDONTWRITEBYTECODE=1 && helper_status=0; timeout --signal=TERM --kill-after=2s 340s python3 '$STAGE/enable-test-vps-locationiq.py' recover-stopped-v3-off '$SOURCE_SHA' '$IMAGE_DIGEST' '$IMAGE_ID' '$VERSION' '$DEPLOYMENT_RUN_KEY' '$TOOLING_SHA' '$RECOVERY_RUN_ID' '$RECOVERY_RUN_ATTEMPT' || helper_status=\$?; exit 0" \
+                >"$result_file" 2>"$error_file"
+          ) || ssh_status=$?
+          parsed=$(python3 - "$result_file" "$RECOVERY_RUN_ID" "$RECOVERY_ADMISSION_B64" <<'PY_RESULT'
+          import base64
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          stages = {
+              "input", "lock", "receipt", "environment", "image", "stopped_admission",
+              "model", "postgres", "recheck", "consumed_record", "candidate",
+              "publication", "published_render", "up", "replacement", "preservation",
+              "cleanup", "failure_stop", "up_completion_unknown",
+          }
+          def pairs(items):
+              result = {}
+              for key, value in items:
+                  if key in result:
+                      raise ValueError("duplicate")
+                  result[key] = value
+              return result
+          try:
+              raw = Path(sys.argv[1]).read_bytes()
+              if len(raw) > 4096 or len(raw.splitlines()) != 1:
+                  raise ValueError("size")
+              value = json.loads(raw, object_pairs_hook=pairs)
+              expected = {
+                  "incident", "run_id", "run_attempt", "old_backend_id", "new_backend_id",
+                  "outcome", "consumed", "published", "stop", "geocoder_off", "healthy",
+                  "postgres_preserved", "failure_stage",
+              }
+              if type(value) is not dict or set(value) != expected:
+                  raise ValueError("fields")
+              grant = json.loads(base64.b64decode(sys.argv[3], validate=True))
+              if (value["incident"] != "46757262962-1"
+                      or value["run_id"] != sys.argv[2]
+                      or value["run_attempt"] != 1
+                      or value["old_backend_id"] != grant["backend_id"]):
+                  raise ValueError("identity")
+              for key in ("old_backend_id",):
+                  if not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{64}", value[key]):
+                      raise ValueError("container id")
+              if value["new_backend_id"] is not None and (
+                  not isinstance(value["new_backend_id"], str)
+                  or not re.fullmatch(r"[0-9a-f]{64}", value["new_backend_id"])
+              ):
+                  raise ValueError("new id")
+              if value["outcome"] not in {
+                  "committed", "rejected", "manual_intervention_required"
+              } or value["consumed"] not in {"not_consumed", "consumed", "unknown"} or \
+                      value["published"] not in {"not_published", "published", "unknown"} or \
+                      value["stop"] not in {
+                          "not_attempted", "verified_stopped", "observed_stopped", "unknown"
+                      } or value["failure_stage"] not in stages:
+                  raise ValueError("classification")
+              for key in ("geocoder_off", "healthy", "postgres_preserved"):
+                  if value[key] is not None and type(value[key]) is not bool:
+                      raise ValueError("boolean")
+              if value["outcome"] == "committed" and (
+                  value["consumed"] != "consumed" or value["published"] != "published"
+                  or value["geocoder_off"] is not True or value["healthy"] is not True
+                  or value["postgres_preserved"] is not True
+              ):
+                  raise ValueError("commit")
+              print("\t".join(str(value[key]) for key in (
+                  "outcome", "consumed", "published", "stop", "failure_stage")))
+          except Exception:
+              print("unknown\tunknown\tunknown\tunknown\tinput")
+          PY_RESULT
+          )
+          IFS=$'\t' read -r helper_outcome consumed_state published_state stop_status failure_stage <<<"$parsed"
+          if [ "$ssh_status" -ne 0 ]; then
+            helper_outcome=unknown
+            consumed_state=unknown
+            published_state=unknown
+            stop_status=unknown
+            failure_stage=up_completion_unknown
+          fi
+          case "$helper_outcome" in
+            committed|rejected|manual_intervention_required|unknown) ;;
+            *) helper_outcome=unknown; consumed_state=unknown; published_state=unknown; stop_status=unknown; failure_stage=input ;;
+          esac
+          {
+            printf 'helper_outcome=%s\n' "$helper_outcome"
+            printf 'consumed_state=%s\n' "$consumed_state"
+            printf 'published_state=%s\n' "$published_state"
+            printf 'stop_status=%s\n' "$stop_status"
+            printf 'failure_stage=%s\n' "$failure_stage"
+          } >>"$GITHUB_OUTPUT"
+          if [ "$ssh_status" -ne 0 ] || [ "$helper_outcome" != committed ]; then
+            exit 1
+          fi
+
       - name: Remove exact staged tooling
         id: staged_cleanup
         if: ${{ always() && steps.stage.outputs.stage != '' }}
@@ -372,6 +589,10 @@ jobs:
                 "rm -f -- '$STAGE/$HELPER' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             locationiq-enable-only:enable-test-vps-locationiq.py)
+              timeout 20s ssh -F "$SSH_CONFIG" test-vps \
+                "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
+              ;;
+            locationiq-recover-v3-stopped-off:enable-test-vps-locationiq.py)
               timeout 20s ssh -F "$SSH_CONFIG" test-vps \
                 "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
@@ -423,3 +644,42 @@ jobs:
             exit 0
           fi
           exit 1
+
+      - name: Report stopped-v3 recovery final classification
+        if: ${{ always() && steps.operation.outputs.mode == 'locationiq-recover-v3-stopped-off' }}
+        shell: bash
+        env:
+          HELPER_OUTCOME: ${{ steps.recovery.outputs.helper_outcome }}
+          CONSUMED: ${{ steps.recovery.outputs.consumed_state }}
+          PUBLISHED: ${{ steps.recovery.outputs.published_state }}
+          STOP_STATUS: ${{ steps.recovery.outputs.stop_status }}
+          FAILURE_STAGE: ${{ steps.recovery.outputs.failure_stage }}
+          RECOVERY_STEP: ${{ steps.recovery.outcome }}
+          STAGED_CLEANUP: ${{ steps.staged_cleanup.outcome }}
+          RUNNER_CLEANUP: ${{ steps.runner_cleanup.outcome }}
+        run: |
+          set -euo pipefail
+          helper_outcome=${HELPER_OUTCOME:-unknown}
+          consumed=${CONSUMED:-unknown}
+          published=${PUBLISHED:-unknown}
+          stop_status=${STOP_STATUS:-unknown}
+          failure_stage=${FAILURE_STAGE:-input}
+          workflow_outcome=manual_intervention_required
+          if [ "$STAGED_CLEANUP" = success ] && [ "$RUNNER_CLEANUP" = success ] &&
+             [ "$RECOVERY_STEP" = success ] && [ "$helper_outcome" = committed ]; then
+            workflow_outcome=committed
+          elif [ "$STAGED_CLEANUP" = success ] && [ "$RUNNER_CLEANUP" = success ] &&
+               [ "$RECOVERY_STEP" = failure ] && [ "$helper_outcome" = rejected ] &&
+               [ "$consumed" = not_consumed ] && [ "$published" = not_published ]; then
+            workflow_outcome=rejected
+          fi
+          {
+            printf '## Stopped-v3 LocationIQ recovery result\n\n'
+            printf -- '- Helper outcome: `%s`\n' "$helper_outcome"
+            printf -- '- Consumed: `%s`\n' "$consumed"
+            printf -- '- Published: `%s`\n' "$published"
+            printf -- '- Stop status: `%s`\n' "$stop_status"
+            printf -- '- Failure stage: `%s`\n' "$failure_stage"
+            printf -- '- Workflow outcome: `%s`\n' "$workflow_outcome"
+          } >>"$GITHUB_STEP_SUMMARY"
+          [ "$workflow_outcome" = committed ]

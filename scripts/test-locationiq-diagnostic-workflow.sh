@@ -51,11 +51,12 @@ require_text '- timepad-token' "$workflow"
 require_text '- locationiq-diagnostic' "$workflow"
 require_text '- locationiq-delivery-off' "$workflow"
 require_text '- locationiq-enable-only' "$workflow"
+require_text '- locationiq-recover-v3-stopped-off' "$workflow"
 require_text "if: github.ref == 'refs/heads/dev'" "$workflow"
 require_text 'name: test-vps' "$workflow"
 require_text 'test-vps-deploy-${{ github.repository }}' "$workflow"
 require_text 'cancel-in-progress: false' "$workflow"
-require_text "timeout-minutes: \${{ inputs.mode == 'locationiq-enable-only' && 10 || 5 }}" "$workflow"
+require_text "inputs.mode == 'locationiq-recover-v3-stopped-off'" "$workflow"
 require_text 'ref: ${{ github.sha }}' "$workflow"
 require_text 'StrictHostKeyChecking yes' "$workflow"
 require_text 'expected_tooling_sha:' "$workflow"
@@ -67,9 +68,10 @@ timepad=$(step_block 'Probe credential and configure only the token')
 diagnostic=$(step_block 'Run LocationIQ fixture diagnostic only')
 delivery=$(step_block 'Configure LocationIQ delivery OFF')
 enable=$(step_block 'Enable LocationIQ only for approved deployed image')
+recovery=$(step_block 'Recover stopped v3 backend with LocationIQ OFF')
 cleanup=$(step_block 'Remove exact staged tooling')
 runner_cleanup=$(step_block 'Remove runner SSH material')
-for name in validation ssh_trust stage timepad diagnostic delivery enable cleanup runner_cleanup; do
+for name in validation ssh_trust stage timepad diagnostic delivery enable recovery cleanup runner_cleanup; do
   [ -n "${!name}" ] || fail "missing workflow step: $name"
 done
 
@@ -99,6 +101,7 @@ export EXPECTED_SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
 export EXPECTED_IMAGE_DIGEST=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export EXPECTED_IMAGE_ID=sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 export EXPECTED_VERSION=1.2.3 DEPLOYMENT_RUN_KEY=123-1
+export RECOVERY_ADMISSION=
 for mode in '' timepad-token locationiq-diagnostic locationiq-delivery-off locationiq-enable-only; do
   output=$TMP/mode-output
   : >"$output"
@@ -114,6 +117,48 @@ for mode in '' timepad-token locationiq-diagnostic locationiq-delivery-off locat
   grep -Fxq "mode=${mode:-timepad-token}" "$output" || fail "mode was not accepted: $mode"
 done
 export GITHUB_SHA=abcdef0123456789abcdef0123456789abcdef01
+admission=$(python3 - <<'PY_ADMISSION_FIXTURE'
+from datetime import datetime, timedelta, timezone
+import json
+now = datetime.now(timezone.utc).replace(microsecond=0)
+print(json.dumps({
+    "incident": "46757262962-1",
+    "failure_evidence_sha256":
+        "3aeb3a32833962381c392925d8a2a098bacbd020db4f9025a3d163869dda3c40",
+    "backend_id": "a" * 64,
+    "created_at": "2026-12-01T22:30:00Z",
+    "admitted_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "expires_at": (now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}, separators=(",", ":")))
+PY_ADMISSION_FIXTURE
+)
+recovery_output=$TMP/recovery-mode-output
+EXPECTED_SOURCE_SHA=268007f1777eeafa9779fdcada3bffabbb9e5774 \
+  EXPECTED_TOOLING_SHA=$GITHUB_SHA \
+  EXPECTED_IMAGE_DIGEST=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+  EXPECTED_IMAGE_ID=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+  EXPECTED_VERSION=1.7.1 DEPLOYMENT_RUN_KEY=46196561585-1 \
+  RECOVERY_ADMISSION="$admission" GITHUB_RUN_ATTEMPT=1 \
+  REQUESTED_MODE=locationiq-recover-v3-stopped-off GITHUB_OUTPUT="$recovery_output" \
+  bash "$TMP/validate-mode.sh"
+grep -Fxq 'mode=locationiq-recover-v3-stopped-off' "$recovery_output" ||
+  fail "stopped-v3 recovery mode was not accepted"
+encoded_admission=$(sed -n 's/^recovery_admission_b64=//p' "$recovery_output")
+[ "$(printf '%s' "$encoded_admission" | base64 --decode)" = "$admission" ] ||
+  fail "recovery admission was not passed as compact bounded stdin data"
+for invalid_admission in '' '{"incident":"wrong"}' "$admission;echo unsafe"; do
+  if EXPECTED_SOURCE_SHA=268007f1777eeafa9779fdcada3bffabbb9e5774 \
+    EXPECTED_TOOLING_SHA=$GITHUB_SHA \
+    EXPECTED_IMAGE_DIGEST=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+    EXPECTED_IMAGE_ID=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+    EXPECTED_VERSION=1.7.1 DEPLOYMENT_RUN_KEY=46196561585-1 \
+    RECOVERY_ADMISSION="$invalid_admission" GITHUB_RUN_ATTEMPT=1 \
+    REQUESTED_MODE=locationiq-recover-v3-stopped-off \
+    GITHUB_OUTPUT="$TMP/invalid-recovery-output" bash "$TMP/validate-mode.sh" \
+    >"$TMP/invalid-recovery.stdout" 2>"$TMP/invalid-recovery.stderr"; then
+    fail "malformed recovery admission was accepted"
+  fi
+done
 for invalid_tooling_sha in '' bad 0123456789abcdef0123456789abcdef01234567; do
   : >"$TMP/invalid-tooling-output"
   if EXPECTED_TOOLING_SHA=$invalid_tooling_sha REQUESTED_MODE=locationiq-enable-only \
@@ -252,12 +297,25 @@ require_text 'STAGE: ${{ steps.stage.outputs.stage }}' "$cleanup"
 require_text 'timepad-token:configure-test-vps-timepad-token.py|locationiq-diagnostic:diagnose-test-vps-locationiq.py|locationiq-delivery-off:configure-test-vps-locationiq.py' \
   "$cleanup_run"
 require_text 'locationiq-enable-only:enable-test-vps-locationiq.py' "$cleanup_run"
+require_text 'locationiq-recover-v3-stopped-off:enable-test-vps-locationiq.py' "$cleanup_run"
 require_text 'production-compose.sh' "$cleanup_run"
 require_text "\$STAGE/\$HELPER" "$cleanup_run"
 require_text "\$STAGE/test_vps_file_trust.py" "$cleanup_run"
 require_text 'rmdir --' "$cleanup_run"
 require_text 'timeout 20s ssh' "$cleanup_run"
 reject_text 'rm -rf' "$cleanup_run"
+recovery_run=$(step_run "$recovery")
+require_text 'object_pairs_hook=pairs' "$recovery_run"
+require_text '"old_backend_id", "new_backend_id"' "$recovery_run"
+require_text '"committed", "rejected", "manual_intervention_required"' "$recovery_run"
+require_text 'helper_outcome=unknown' "$recovery_run"
+require_text 'up_completion_unknown' "$recovery_run"
+require_text 'if [ "$ssh_status" -ne 0 ]' "$recovery_run"
+require_text 'Report stopped-v3 recovery final classification' "$workflow"
+recovery_report=$(step_block 'Report stopped-v3 recovery final classification')
+require_text 'STAGED_CLEANUP: ${{ steps.staged_cleanup.outcome }}' "$recovery_report"
+require_text 'RUNNER_CLEANUP: ${{ steps.runner_cleanup.outcome }}' "$recovery_report"
+require_text 'workflow_outcome=committed' "$recovery_report"
 require_text 'if: always()' "$runner_cleanup"
 
 printf '%s\n' "$stage_run" >"$TMP/stage.sh"

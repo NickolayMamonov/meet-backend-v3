@@ -607,6 +607,314 @@ class BudgetTests(unittest.TestCase):
             self.assertFalse(list(stage.rglob("*.pyc")))
             self.assertFalse(list(stage.rglob("__pycache__")))
 
+
+class RecoveryAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.now = tool.datetime(2026, 12, 2, 8, 0, 0, tzinfo=tool.timezone.utc)
+        self.value = {
+            "incident": tool.RECOVERY_INCIDENT,
+            "failure_evidence_sha256": tool.RECOVERY_EVIDENCE,
+            "backend_id": "a" * 64,
+            "created_at": "2026-12-01T22:30:00Z",
+            "admitted_at": "2026-12-02T07:55:00Z",
+            "expires_at": "2026-12-02T08:05:00Z",
+        }
+
+    def parse(self, value=None, *, raw=None):
+        if raw is None:
+            raw = json.dumps(self.value if value is None else value,
+                             separators=(",", ":")).encode()
+        return tool.parse_recovery_admission(raw, now=self.now)
+
+    def test_exact_fresh_incident_admission(self):
+        self.assertEqual(self.parse()["backend_id"], "a" * 64)
+
+    def test_rejects_identity_timestamp_and_expiry_mutations(self):
+        mutations = (
+            ("incident", "other"),
+            ("failure_evidence_sha256", "0" * 64),
+            ("backend_id", "not-an-id"),
+            ("created_at", "2026-12-01T22:00:00Z"),
+            ("admitted_at", "2026-12-02T07:40:00Z"),
+            ("expires_at", "2026-12-02T08:20:00Z"),
+        )
+        for key, value in mutations:
+            candidate = dict(self.value, **{key: value})
+            with self.subTest(key=key), self.assertRaises(tool.Rejected):
+                self.parse(candidate)
+
+    def test_rejects_extra_missing_duplicate_malformed_and_oversize_input(self):
+        for candidate in (
+            dict(self.value, extra="value"),
+            {key: value for key, value in self.value.items() if key != "backend_id"},
+        ):
+            with self.subTest(candidate=candidate), self.assertRaises(tool.Rejected):
+                self.parse(candidate)
+        duplicate = json.dumps(self.value, separators=(",", ":")).replace(
+            '"incident":', '"incident":"46757262962-1","incident":', 1)
+        with self.assertRaises(tool.Rejected):
+            self.parse(raw=duplicate.encode())
+        with self.assertRaises(tool.Rejected):
+            self.parse(raw=b"{" + b" " * 2048)
+        with self.assertRaises(tool.Rejected):
+            self.parse(raw=b"{")
+
+    def test_rejects_not_yet_admitted_and_expired_windows(self):
+        for now in (tool.datetime(2026, 12, 2, 7, 54, 59, tzinfo=tool.timezone.utc),
+                    tool.datetime(2026, 12, 2, 8, 5, 1, tzinfo=tool.timezone.utc)):
+            with self.subTest(now=now), self.assertRaises(tool.Rejected):
+                tool.parse_recovery_admission(json.dumps(self.value).encode(), now=now)
+
+    def test_closed_recovery_model_and_preserved_backend_fields(self):
+        model = {
+            "name": "meet-production",
+            "services": {
+                "backend": {
+                    "image": tool.IMAGE + "@" + tool.RECOVERY_DIGEST,
+                    "pull_policy": "never",
+                    "environment": {"GEOCODER_ENABLED": "false", "LOCATIONIQ_KEY": KEY},
+                    "user": "10001:10001", "tmpfs": ["/tmp"],
+                    "read_only": True, "init": True, "cap_drop": ["ALL"],
+                    "security_opt": ["no-new-privileges:true"],
+                    "restart": "unless-stopped", "mem_limit": "512m",
+                    "logging": {"driver": "local", "options": {"max-size": "10m"}},
+                    "volumes": [{"type": "volume", "source": "uploads_data",
+                                 "target": "/data/uploads"}],
+                    "ports": [{"target": 8080, "published": "8080",
+                               "host_ip": "127.0.0.1"}],
+                },
+                "postgres": {},
+            },
+            "networks": {"default": {"name": tool.RECOVERY_NETWORK}},
+            "volumes": {
+                "postgres_data": {"name": "meet-production_postgres_data"},
+                "uploads_data": {"name": "meet-production_uploads_data"},
+            },
+        }
+        self.assertEqual(tool._recovery_model(model)[3], "8080")
+        for key, changed in (
+            ("privileged", True), ("network_mode", "host"), ("devices", ["/dev/null"]),
+            ("dns", ["8.8.8.8"]), ("links", ["other:backend"]),
+            ("sysctls", {"net.ipv4.ip_forward": "1"}),
+            ("storage_opt", {"size": "1G"}), ("publish_all_ports", True),
+            ("cap_add", ["SYS_ADMIN"]), ("extra_hosts", ["host:127.0.0.1"]),
+        ):
+            candidate = copy.deepcopy(model)
+            candidate["services"]["backend"][key] = changed
+            with self.subTest(key=key), self.assertRaises(tool.Rejected):
+                tool._recovery_model(candidate)
+        candidate = copy.deepcopy(model)
+        candidate["services"]["backend"]["unknown_preserved_sentinel"] = True
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_model(candidate)
+
+    def test_recovery_model_accepts_only_named_alias_permutation(self):
+        model = {
+            "name": "meet-production",
+            "services": {
+                "backend": {
+                    "pull_policy": "never", "environment": {},
+                    "user": "10001:10001", "tmpfs": ["/tmp"],
+                    "read_only": True, "init": True, "cap_drop": ["ALL"],
+                    "security_opt": ["no-new-privileges:true"], "restart": "unless-stopped",
+                    "mem_limit": "512m", "logging": {"driver": "local", "options": {}},
+                    "volumes": [{"type": "volume", "source": "uploads_data",
+                                 "target": "/data/uploads"}],
+                    "ports": [{"target": 8080, "published": 8080, "host_ip": "127.0.0.1"}],
+                    "networks": {"default": {"aliases": ["custom", "stable"]}},
+                }, "postgres": {},
+            },
+            "networks": {"default": {"name": tool.RECOVERY_NETWORK}},
+            "volumes": {
+                "postgres_data": {"name": "meet-production_postgres_data"},
+                "uploads_data": {"name": "meet-production_uploads_data"},
+            },
+        }
+        self.assertEqual(tool._recovery_model(model)[2], ["custom", "stable"])
+        model["services"]["backend"]["networks"]["default"]["aliases"] = ["backend"]
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_model(model)
+
+    def test_closed_hostconfig_projection_rejects_each_preserved_field_mutation(self):
+        model = {"services": {"backend": {
+            "logging": {"options": {"max-size": "10m"}},
+        }}}
+        host = {
+            "ReadonlyRootfs": True, "Init": True, "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"], "Tmpfs": {"/tmp": ""},
+            "Memory": 536870912,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "LogConfig": {"Type": "local", "Config": {"max-size": "10m"}},
+            "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]},
+            "NetworkMode": tool.RECOVERY_NETWORK,
+            "Privileged": False, "PublishAllPorts": False, "CapAdd": [],
+            "Devices": [], "DeviceRequests": [], "DeviceCgroupRules": [],
+            "Dns": [], "DnsOptions": [], "DnsSearch": [], "ExtraHosts": [],
+            "GroupAdd": [], "Links": [], "VolumesFrom": [], "Sysctls": {},
+            "StorageOpt": {}, "PidMode": "", "UTSMode": "", "UsernsMode": "",
+            "IpcMode": "private",
+        }
+        self.assertEqual(tool._recovery_hostconfig(
+            {"HostConfig": host}, model, "8080", 536870912), host)
+        mutations = {
+            "ReadonlyRootfs": False, "Init": False, "CapDrop": [],
+            "SecurityOpt": [], "Tmpfs": {}, "Memory": 536870911,
+            "RestartPolicy": {"Name": "always", "MaximumRetryCount": 0},
+            "LogConfig": {"Type": "json-file", "Config": {}},
+            "PortBindings": {}, "NetworkMode": "bridge",
+            "Privileged": True, "PublishAllPorts": True, "CapAdd": ["ALL"],
+            "Devices": [{"PathOnHost": "/dev/null"}], "DeviceRequests": [{"Count": -1}],
+            "DeviceCgroupRules": ["c 1:3 rwm"], "Dns": ["8.8.8.8"],
+            "DnsOptions": ["ndots:1"], "DnsSearch": ["invalid"],
+            "ExtraHosts": ["host:127.0.0.1"], "GroupAdd": ["0"],
+            "Links": ["/foreign:/backend"], "VolumesFrom": ["/foreign"],
+            "Sysctls": {"net.ipv4.ip_forward": "1"}, "StorageOpt": {"size": "1G"},
+            "PidMode": "host", "UTSMode": "host", "UsernsMode": "host",
+            "IpcMode": "host",
+        }
+        for key, value in mutations.items():
+            candidate = dict(host, **{key: value})
+            with self.subTest(key=key), self.assertRaises(tool.Rejected):
+                tool._recovery_hostconfig({"HostConfig": candidate}, model, "8080", 536870912)
+        old_with_unknown = dict(host, UnknownHostOption={"preserved": True})
+        new_with_unknown = dict(old_with_unknown, UnknownHostOption={"preserved": False})
+        self.assertEqual(tool._recovery_hostconfig(
+            {"HostConfig": old_with_unknown}, model, "8080", 536870912),
+            old_with_unknown)
+        self.assertNotEqual(old_with_unknown, new_with_unknown)
+
+    def test_closed_network_projection_requires_every_preserved_endpoint_field(self):
+        container = {"Id": "a" * 64, "Name": "/meet-production-backend-1"}
+        endpoint = {
+            "NetworkID": "b" * 64, "IPAMConfig": None, "Links": None, "DriverOpts": None,
+            "Aliases": ["backend", "meet-production-backend-1", "a" * 64],
+            "DNSNames": ["backend", "meet-production-backend-1", "a" * 64],
+            "EndpointID": "c" * 64, "IPAddress": "172.20.0.2", "IPPrefixLen": 16,
+            "Gateway": "172.20.0.1", "MacAddress": "02:42:ac:14:00:02",
+            "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "IPv6Gateway": "",
+        }
+        self.assertIsNone(tool._recovery_network_values(
+            endpoint, container, [], running=True))
+        mutations = {
+            "NetworkID": "foreign", "IPAMConfig": {"IPv4Address": "172.20.0.3"},
+            "Links": ["foreign"], "DriverOpts": {"com.docker.network.endpoint.exposedports": ""},
+            "Aliases": ["backend"], "DNSNames": ["foreign"],
+            "EndpointID": "bad", "IPAddress": "not-an-ip", "IPPrefixLen": 0,
+            "Gateway": "bad", "MacAddress": "01:00:00:00:00:00",
+            "GlobalIPv6Address": "2001:db8::1", "GlobalIPv6PrefixLen": 64,
+            "IPv6Gateway": "2001:db8::2",
+        }
+        for key, value in mutations.items():
+            candidate = dict(endpoint, **{key: value})
+            with self.subTest(key=key), self.assertRaises(tool.Rejected):
+                tool._recovery_network_values(candidate, container, [], running=True)
+        for key in endpoint.keys() - {"DNSNames"}:
+            candidate = dict(endpoint)
+            del candidate[key]
+            with self.subTest(missing=key), self.assertRaises(tool.Rejected):
+                tool._recovery_network_values(candidate, container, [], running=True)
+
+    def test_mount_projection_preserves_every_mount_field_and_sorts_destinations(self):
+        mounts = [
+            {"Type": "volume", "Name": "meet-production_uploads_data",
+             "Source": "/var/lib/docker/volumes/uploads/_data",
+             "Destination": "/data/uploads", "Driver": "local", "Mode": "z",
+             "RW": True, "Propagation": ""},
+            {"Type": "tmpfs", "Name": "", "Source": "", "Destination": "/tmp",
+             "Driver": "", "Mode": "", "RW": True, "Propagation": ""},
+        ]
+        model = {"services": {"backend": {"tmpfs": ["/tmp"]}}}
+        projected = tool._recovery_mounts({"Mounts": mounts}, model)
+        self.assertEqual([item["Destination"] for item in projected],
+                         ["/data/uploads", "/tmp"])
+        fields = dict(mounts[0])
+        for key in fields:
+            candidate = copy.deepcopy(mounts)
+            candidate[0][key] = not fields[key] if isinstance(fields[key], bool) else "changed"
+            with self.subTest(field=key):
+                try:
+                    changed = tool._recovery_mounts({"Mounts": candidate}, model)
+                except tool.Rejected:
+                    continue
+                self.assertNotEqual(projected, changed)
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_mounts({"Mounts": [dict(mounts[0], Destination="/other")]}, model)
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_mounts({"Mounts": [mounts[0], dict(mounts[0])]}, model)
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_mounts({}, model)
+
+    @staticmethod
+    def stop_recovery(old_id="a" * 64):
+        recovery = object.__new__(tool.StoppedV3Recovery)
+        recovery.lock_held = True
+        recovery.published_state = "published"
+        recovery.up_may_have_started = False
+        recovery.up_completed = False
+        recovery.old_id = old_id
+        recovery.old_created = "2026-12-01T22:30:00Z"
+        recovery.old_projection = {
+            "working_dir": "/opt/meet-backend",
+            "config_files": "/opt/meet-backend/compose.yml",
+        }
+        recovery.owned_replacement = None
+        return recovery
+
+    @staticmethod
+    def stop_record(container_id, *, created="2026-12-01T22:30:00Z", replace=None):
+        labels = {
+            "com.docker.compose.project": "meet-production",
+            "com.docker.compose.service": "backend",
+            "com.docker.compose.container-number": "1",
+            "com.docker.compose.oneoff": "False",
+            "org.opencontainers.image.revision": tool.RECOVERY_SOURCE,
+            "org.opencontainers.image.version": tool.RECOVERY_VERSION,
+            "org.opencontainers.image.source": tool.SOURCE,
+            "com.docker.compose.project.working_dir": "/opt/meet-backend",
+            "com.docker.compose.project.config_files": "/opt/meet-backend/compose.yml",
+        }
+        if replace is not None:
+            labels["com.docker.compose.replace"] = replace
+        return {
+            "Id": container_id, "Created": created, "Image": tool.RECOVERY_IMAGE_ID,
+            "Config": {"Image": tool.IMAGE + "@" + tool.RECOVERY_DIGEST, "Labels": labels},
+            "State": {"Running": True},
+        }
+
+    def test_owned_stop_predicate_allows_only_admitted_old_before_up(self):
+        recovery = self.stop_recovery()
+        target = self.stop_record(recovery.old_id)
+        self.assertEqual(recovery._stop_target([recovery.old_id], target,
+                                               discovery_wall=None, discovery_mono=None),
+                         (recovery.old_id, True, False))
+        with self.assertRaises(tool.Rejected):
+            recovery._stop_target(["b" * 64], target,
+                                  discovery_wall=None, discovery_mono=None)
+
+    def test_ambiguous_up_requires_unique_replace_lineage_and_time_window(self):
+        recovery = self.stop_recovery()
+        replacement_id = "b" * 64
+        recovery.up_may_have_started = True
+        recovery.up_started_wall = tool.datetime(2026, 12, 2, 8, 0, 0,
+                                                  tzinfo=tool.timezone.utc)
+        recovery.up_started_mono = 100.0
+        upper_wall = tool.datetime(2026, 12, 2, 8, 0, 2, tzinfo=tool.timezone.utc)
+        candidate = self.stop_record(
+            replacement_id, created="2026-12-02T08:00:01Z", replace=recovery.old_id)
+        self.assertEqual(recovery._stop_target(
+            [replacement_id], candidate, discovery_wall=upper_wall,
+            discovery_mono=102.0), (replacement_id, True, True))
+        for ids, record in (
+            ([replacement_id, "c" * 64], candidate),
+            ([replacement_id], self.stop_record(
+                replacement_id, created="2026-12-02T08:00:01Z", replace="d" * 64)),
+            ([replacement_id], self.stop_record(
+                replacement_id, created="2026-12-02T07:59:59Z", replace=recovery.old_id)),
+        ):
+            with self.subTest(ids=ids, record=record), self.assertRaises(tool.Rejected):
+                recovery._stop_target(ids, record, discovery_wall=upper_wall,
+                                      discovery_mono=102.0)
+
     def test_main_never_prints_exception_or_key_material(self):
         import contextlib
         output = io.StringIO()
