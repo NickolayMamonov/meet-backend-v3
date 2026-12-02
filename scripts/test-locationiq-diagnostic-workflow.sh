@@ -51,11 +51,12 @@ require_text '- timepad-token' "$workflow"
 require_text '- locationiq-diagnostic' "$workflow"
 require_text '- locationiq-delivery-off' "$workflow"
 require_text '- locationiq-enable-only' "$workflow"
+require_text '- locationiq-recover-v3-stopped-off' "$workflow"
 require_text "if: github.ref == 'refs/heads/dev'" "$workflow"
 require_text 'name: test-vps' "$workflow"
 require_text 'test-vps-deploy-${{ github.repository }}' "$workflow"
 require_text 'cancel-in-progress: false' "$workflow"
-require_text "timeout-minutes: \${{ inputs.mode == 'locationiq-enable-only' && 10 || 5 }}" "$workflow"
+require_text "inputs.mode == 'locationiq-recover-v3-stopped-off'" "$workflow"
 require_text 'ref: ${{ github.sha }}' "$workflow"
 require_text 'StrictHostKeyChecking yes' "$workflow"
 require_text 'expected_tooling_sha:' "$workflow"
@@ -67,9 +68,10 @@ timepad=$(step_block 'Probe credential and configure only the token')
 diagnostic=$(step_block 'Run LocationIQ fixture diagnostic only')
 delivery=$(step_block 'Configure LocationIQ delivery OFF')
 enable=$(step_block 'Enable LocationIQ only for approved deployed image')
+recovery=$(step_block 'Recover stopped v3 backend with LocationIQ OFF')
 cleanup=$(step_block 'Remove exact staged tooling')
 runner_cleanup=$(step_block 'Remove runner SSH material')
-for name in validation ssh_trust stage timepad diagnostic delivery enable cleanup runner_cleanup; do
+for name in validation ssh_trust stage timepad diagnostic delivery enable recovery cleanup runner_cleanup; do
   [ -n "${!name}" ] || fail "missing workflow step: $name"
 done
 
@@ -99,6 +101,7 @@ export EXPECTED_SOURCE_SHA=0123456789abcdef0123456789abcdef01234567
 export EXPECTED_IMAGE_DIGEST=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export EXPECTED_IMAGE_ID=sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 export EXPECTED_VERSION=1.2.3 DEPLOYMENT_RUN_KEY=123-1
+export RECOVERY_ADMISSION=
 for mode in '' timepad-token locationiq-diagnostic locationiq-delivery-off locationiq-enable-only; do
   output=$TMP/mode-output
   : >"$output"
@@ -114,6 +117,48 @@ for mode in '' timepad-token locationiq-diagnostic locationiq-delivery-off locat
   grep -Fxq "mode=${mode:-timepad-token}" "$output" || fail "mode was not accepted: $mode"
 done
 export GITHUB_SHA=abcdef0123456789abcdef0123456789abcdef01
+admission=$(python3 - <<'PY_ADMISSION_FIXTURE'
+from datetime import datetime, timedelta, timezone
+import json
+now = datetime.now(timezone.utc).replace(microsecond=0)
+print(json.dumps({
+    "incident": "46757262962-1",
+    "failure_evidence_sha256":
+        "3aeb3a32833962381c392925d8a2a098bacbd020db4f9025a3d163869dda3c40",
+    "backend_id": "a" * 64,
+    "created_at": "2026-12-01T22:30:00Z",
+    "admitted_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "expires_at": (now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}, separators=(",", ":")))
+PY_ADMISSION_FIXTURE
+)
+recovery_output=$TMP/recovery-mode-output
+EXPECTED_SOURCE_SHA=268007f1777eeafa9779fdcada3bffabbb9e5774 \
+  EXPECTED_TOOLING_SHA=$GITHUB_SHA \
+  EXPECTED_IMAGE_DIGEST=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+  EXPECTED_IMAGE_ID=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+  EXPECTED_VERSION=1.7.1 DEPLOYMENT_RUN_KEY=46196561585-1 \
+  RECOVERY_ADMISSION="$admission" GITHUB_RUN_ATTEMPT=1 \
+  REQUESTED_MODE=locationiq-recover-v3-stopped-off GITHUB_OUTPUT="$recovery_output" \
+  bash "$TMP/validate-mode.sh"
+grep -Fxq 'mode=locationiq-recover-v3-stopped-off' "$recovery_output" ||
+  fail "stopped-v3 recovery mode was not accepted"
+encoded_admission=$(sed -n 's/^recovery_admission_b64=//p' "$recovery_output")
+[ "$(printf '%s' "$encoded_admission" | base64 --decode)" = "$admission" ] ||
+  fail "recovery admission was not passed as compact bounded stdin data"
+for invalid_admission in '' '{"incident":"wrong"}' "$admission;echo unsafe"; do
+  if EXPECTED_SOURCE_SHA=268007f1777eeafa9779fdcada3bffabbb9e5774 \
+    EXPECTED_TOOLING_SHA=$GITHUB_SHA \
+    EXPECTED_IMAGE_DIGEST=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+    EXPECTED_IMAGE_ID=sha256:126f4fe440a88ffa2d7733c7297d9d492af557866456df8955f62bc2715540eb \
+    EXPECTED_VERSION=1.7.1 DEPLOYMENT_RUN_KEY=46196561585-1 \
+    RECOVERY_ADMISSION="$invalid_admission" GITHUB_RUN_ATTEMPT=1 \
+    REQUESTED_MODE=locationiq-recover-v3-stopped-off \
+    GITHUB_OUTPUT="$TMP/invalid-recovery-output" bash "$TMP/validate-mode.sh" \
+    >"$TMP/invalid-recovery.stdout" 2>"$TMP/invalid-recovery.stderr"; then
+    fail "malformed recovery admission was accepted"
+  fi
+done
 for invalid_tooling_sha in '' bad 0123456789abcdef0123456789abcdef01234567; do
   : >"$TMP/invalid-tooling-output"
   if EXPECTED_TOOLING_SHA=$invalid_tooling_sha REQUESTED_MODE=locationiq-enable-only \
@@ -246,18 +291,152 @@ reject_text 'GITHUB_STEP_SUMMARY' "$delivery_run"
 require_text 'set +x' "$delivery_run"
 
 cleanup_run=$(step_run "$cleanup")
+printf '%s\n' "$cleanup_run" >"$TMP/cleanup.sh"
 require_text 'always()' "$cleanup"
 require_text 'HELPER: ${{ steps.stage.outputs.helper }}' "$cleanup"
 require_text 'STAGE: ${{ steps.stage.outputs.stage }}' "$cleanup"
 require_text 'timepad-token:configure-test-vps-timepad-token.py|locationiq-diagnostic:diagnose-test-vps-locationiq.py|locationiq-delivery-off:configure-test-vps-locationiq.py' \
   "$cleanup_run"
 require_text 'locationiq-enable-only:enable-test-vps-locationiq.py' "$cleanup_run"
+require_text 'locationiq-recover-v3-stopped-off:enable-test-vps-locationiq.py' "$cleanup_run"
 require_text 'production-compose.sh' "$cleanup_run"
 require_text "\$STAGE/\$HELPER" "$cleanup_run"
 require_text "\$STAGE/test_vps_file_trust.py" "$cleanup_run"
 require_text 'rmdir --' "$cleanup_run"
-require_text 'timeout 20s ssh' "$cleanup_run"
+require_text 'bounded_cleanup_ssh()' "$cleanup_run"
+require_text 'timeout --signal=TERM --kill-after=2s 20s bash -c' "$cleanup_run"
+require_text 'setsid ssh -F "$1" test-vps "$2"' "$cleanup_run"
+require_text 'kill -TERM -- "-$child"' "$cleanup_run"
+require_text 'kill -KILL -- "-$child"' "$cleanup_run"
 reject_text 'rm -rf' "$cleanup_run"
+
+# Exercise the exact cleanup snippet with real GNU timeout and a local fake SSH
+# process that ignores TERM and leaves a TERM-ignoring descendant behind.
+sed 's/20s bash -c/1s bash -c/g' "$TMP/cleanup.sh" >"$TMP/cleanup-fast.sh"
+mkdir "$TMP/fake-bin"
+python3 - "$TMP/fake-bin/ssh" <<'PY_FAKE_SSH'
+from pathlib import Path
+import sys
+
+Path(sys.argv[1]).write_text("""#!/bin/bash
+command=${!#}
+printf '%s\\n' "$command" >"$SSH_LOG"
+if [ "${MOCK_HANG:-0}" = 1 ]; then
+  trap '' TERM
+  sleep 30 &
+  child=$!
+  printf '%s\\n' "$child" >"$CHILD_PID"
+  wait "$child"
+fi
+echo cleanup >>"$MOCK_LOG"
+[ "$MOCK_FAIL" != cleanup ] || exit 43
+command=${command//"$FIXTURE_STAGE"/"$MOCK_REMOTE"}
+bash -c "$command"
+""")
+PY_FAKE_SSH
+chmod 700 "$TMP/fake-bin/ssh"
+export PATH="$TMP/fake-bin:$PATH" MOCK_HANG=0
+python3 - "$TMP" <<'PY_CLEANUP_TIMEOUT'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+child_pid_file = root / "child.pid"
+ssh_log = root / "ssh.log"
+env = dict(os.environ, PATH=str(root / "fake-bin") + os.pathsep + os.environ["PATH"],
+           SSH_CONFIG=str(root / "mock-ssh-config"), STAGE=
+           "/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+           HELPER="enable-test-vps-locationiq.py",
+           MODE="locationiq-recover-v3-stopped-off",
+           CHILD_PID=str(child_pid_file), SSH_LOG=str(ssh_log))
+env.update(MOCK_HANG="1", MOCK_LOG=str(root / "mock.log"),
+           MOCK_REMOTE=str(root / "remote"), MOCK_FAIL="none",
+           FIXTURE_STAGE="/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+Path(env["MOCK_REMOTE"]).mkdir()
+for name in ("BASH_FUNC_ssh%%", "BASH_FUNC_timeout%%"):
+    env.pop(name, None)
+started = time.monotonic()
+result = subprocess.run(["bash", str(root / "cleanup-fast.sh")],
+                        env=env, capture_output=True, timeout=8)
+elapsed = time.monotonic() - started
+assert child_pid_file.is_file(), (
+    result.returncode, elapsed, result.stdout, result.stderr)
+assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+assert elapsed < 5, elapsed
+command = ssh_log.read_text()
+stage = "/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+assert f"rm -f -- '{stage}/enable-test-vps-locationiq.py'" in command
+assert f"'{stage}/test_vps_file_trust.py' && rmdir -- '{stage}'" in command
+assert "rm -rf" not in command
+pid = int(child_pid_file.read_text())
+proc_stat = Path(f"/proc/{pid}/stat")
+if proc_stat.exists():
+    assert proc_stat.read_text().split()[2] == "Z", "timeout left descendant running"
+print("workflow cleanup process-group timeout passed")
+PY_CLEANUP_TIMEOUT
+
+# Execute the workflow's result parser against valid and malformed result records.
+awk '
+  /python3 - "\$result_file" "\$RECOVERY_RUN_ID"/ { in_parser=1; next }
+  in_parser && /^          PY_RESULT$/ { exit }
+  in_parser { sub(/^          /, ""); print }
+' "$WORKFLOW" >"$TMP/recovery-result-parser.py"
+python3 - "$TMP/recovery-result-parser.py" <<'PY_PARSER_TEST'
+import base64
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+parser = Path(sys.argv[1])
+value = {
+    "incident": "46757262962-1", "run_id": "123456", "run_attempt": 1,
+    "old_backend_id": "a" * 64, "new_backend_id": "b" * 64,
+    "outcome": "committed", "consumed": "consumed", "published": "published",
+    "stop": "not_attempted", "geocoder_off": True, "healthy": True,
+    "postgres_preserved": True, "failure_stage": "preservation",
+}
+grant = base64.b64encode(json.dumps({"backend_id": "a" * 64}).encode()).decode()
+def parsed(candidate):
+    with tempfile.NamedTemporaryFile() as result:
+        result.write(json.dumps(candidate, separators=(",", ":")).encode() + b"\n")
+        result.flush()
+        return subprocess.check_output(
+            [sys.executable, str(parser), result.name, "123456", grant], text=True).strip()
+
+assert parsed(value) == "committed\tconsumed\tpublished\tnot_attempted\tpreservation"
+mutations = (
+    {"run_attempt": True},
+    {"outcome": "committed", "new_backend_id": None},
+    {"outcome": "committed", "stop": "unknown"},
+    {"outcome": "committed", "failure_stage": "up"},
+    {"outcome": "committed", "published": "unknown"},
+    {"outcome": "rejected", "run_attempt": 1.0},
+    {"healthy": 1},
+    {"new_backend_id": "not-an-id"},
+)
+for mutation in mutations:
+    candidate = dict(value)
+    candidate.update(mutation)
+    assert parsed(candidate).startswith("unknown\t"), mutation
+print("workflow recovery result parser execution passed")
+PY_PARSER_TEST
+recovery_run=$(step_run "$recovery")
+require_text 'object_pairs_hook=pairs' "$recovery_run"
+require_text '"old_backend_id", "new_backend_id"' "$recovery_run"
+require_text '"committed", "rejected", "manual_intervention_required"' "$recovery_run"
+require_text 'helper_outcome=unknown' "$recovery_run"
+require_text 'up_completion_unknown' "$recovery_run"
+require_text 'if [ "$ssh_status" -ne 0 ]' "$recovery_run"
+require_text 'Report stopped-v3 recovery final classification' "$workflow"
+recovery_report=$(step_block 'Report stopped-v3 recovery final classification')
+require_text 'STAGED_CLEANUP: ${{ steps.staged_cleanup.outcome }}' "$recovery_report"
+require_text 'RUNNER_CLEANUP: ${{ steps.runner_cleanup.outcome }}' "$recovery_report"
+require_text 'workflow_outcome=committed' "$recovery_report"
 require_text 'if: always()' "$runner_cleanup"
 
 printf '%s\n' "$stage_run" >"$TMP/stage.sh"
@@ -330,6 +509,28 @@ export -f ssh scp timeout
 export FIXTURE_STAGE=/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export FIXTURE_KEY=MOCK-KEY-NOT-A-REAL-SECRET-123
 export SSH_CONFIG="$TMP/mock-ssh-config"
+python3 - "$TMP/fake-bin/ssh" <<'PY_FAKE_SSH'
+from pathlib import Path
+import sys
+
+Path(sys.argv[1]).write_text("""#!/bin/bash
+if [ "${MOCK_HANG:-0}" = 1 ]; then
+  trap '' TERM
+  sleep 30 &
+  child=$!
+  printf '%s\\n' "$child" >"$CHILD_PID"
+  printf '%s\\n' "$child" >"$SSH_LOG"
+  wait "$child"
+fi
+command=${!#}
+echo cleanup >>"$MOCK_LOG"
+[ "$MOCK_FAIL" != cleanup ] || exit 43
+command=${command//"$FIXTURE_STAGE"/"$MOCK_REMOTE"}
+bash -c "$command"
+""")
+PY_FAKE_SSH
+chmod 700 "$TMP/fake-bin/ssh"
+export PATH="$TMP/fake-bin:$PATH" MOCK_HANG=0
 touch "$SSH_CONFIG"
 
 for mode in timepad-token locationiq-diagnostic locationiq-delivery-off locationiq-enable-only; do
