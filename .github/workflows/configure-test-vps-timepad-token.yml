@@ -587,18 +587,30 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$STAGE" =~ ^/opt/meet-backend/\.timepad-token-config\.[a-f0-9]{32}$ ]]
+          bounded_cleanup_ssh() {
+            local remote_command=$1
+            timeout --signal=TERM --kill-after=2s 20s bash -c '
+              setsid ssh -F "$1" test-vps "$2" &
+              child=$!
+              cleanup_child() {
+                trap - TERM INT HUP
+                kill -TERM -- "-$child" 2>/dev/null || true
+                kill -KILL -- "-$child" 2>/dev/null || true
+                wait "$child" 2>/dev/null || true
+              }
+              trap cleanup_child TERM INT HUP
+              wait "$child"
+            ' cleanup "$SSH_CONFIG" "$remote_command"
+          }
           case "$MODE:$HELPER" in
             timepad-token:configure-test-vps-timepad-token.py|locationiq-diagnostic:diagnose-test-vps-locationiq.py|locationiq-delivery-off:configure-test-vps-locationiq.py)
-              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
-                "rm -f -- '$STAGE/$HELPER' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
+              bounded_cleanup_ssh "rm -f -- '$STAGE/$HELPER' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             locationiq-enable-only:enable-test-vps-locationiq.py)
-              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
-                "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
+              bounded_cleanup_ssh "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             locationiq-recover-v3-stopped-off:enable-test-vps-locationiq.py)
-              timeout --signal=TERM --kill-after=2s 20s ssh -F "$SSH_CONFIG" test-vps \
-                "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
+              bounded_cleanup_ssh "rm -f -- '$STAGE/enable-test-vps-locationiq.py' '$STAGE/configure-test-vps-locationiq.py' '$STAGE/production-compose.sh' '$STAGE/test_vps_file_trust.py' && rmdir -- '$STAGE'"
               ;;
             *) echo "unsupported staged tooling selection" >&2; exit 1 ;;
           esac

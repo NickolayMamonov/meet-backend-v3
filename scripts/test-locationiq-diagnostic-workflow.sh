@@ -291,6 +291,7 @@ reject_text 'GITHUB_STEP_SUMMARY' "$delivery_run"
 require_text 'set +x' "$delivery_run"
 
 cleanup_run=$(step_run "$cleanup")
+printf '%s\n' "$cleanup_run" >"$TMP/cleanup.sh"
 require_text 'always()' "$cleanup"
 require_text 'HELPER: ${{ steps.stage.outputs.helper }}' "$cleanup"
 require_text 'STAGE: ${{ steps.stage.outputs.stage }}' "$cleanup"
@@ -302,8 +303,80 @@ require_text 'production-compose.sh' "$cleanup_run"
 require_text "\$STAGE/\$HELPER" "$cleanup_run"
 require_text "\$STAGE/test_vps_file_trust.py" "$cleanup_run"
 require_text 'rmdir --' "$cleanup_run"
-require_text 'timeout --signal=TERM --kill-after=2s 20s ssh' "$cleanup_run"
+require_text 'bounded_cleanup_ssh()' "$cleanup_run"
+require_text 'timeout --signal=TERM --kill-after=2s 20s bash -c' "$cleanup_run"
+require_text 'setsid ssh -F "$1" test-vps "$2"' "$cleanup_run"
+require_text 'kill -TERM -- "-$child"' "$cleanup_run"
+require_text 'kill -KILL -- "-$child"' "$cleanup_run"
 reject_text 'rm -rf' "$cleanup_run"
+
+# Exercise the exact cleanup snippet with real GNU timeout and a local fake SSH
+# process that ignores TERM and leaves a TERM-ignoring descendant behind.
+sed 's/20s bash -c/1s bash -c/g' "$TMP/cleanup.sh" >"$TMP/cleanup-fast.sh"
+mkdir "$TMP/fake-bin"
+python3 - "$TMP/fake-bin/ssh" <<'PY_FAKE_SSH'
+from pathlib import Path
+import sys
+
+Path(sys.argv[1]).write_text("""#!/bin/bash
+command=${!#}
+printf '%s\\n' "$command" >"$SSH_LOG"
+if [ "${MOCK_HANG:-0}" = 1 ]; then
+  trap '' TERM
+  sleep 30 &
+  child=$!
+  printf '%s\\n' "$child" >"$CHILD_PID"
+  wait "$child"
+fi
+echo cleanup >>"$MOCK_LOG"
+[ "$MOCK_FAIL" != cleanup ] || exit 43
+command=${command//"$FIXTURE_STAGE"/"$MOCK_REMOTE"}
+bash -c "$command"
+""")
+PY_FAKE_SSH
+chmod 700 "$TMP/fake-bin/ssh"
+export PATH="$TMP/fake-bin:$PATH" MOCK_HANG=0
+python3 - "$TMP" <<'PY_CLEANUP_TIMEOUT'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+child_pid_file = root / "child.pid"
+ssh_log = root / "ssh.log"
+env = dict(os.environ, PATH=str(root / "fake-bin") + os.pathsep + os.environ["PATH"],
+           SSH_CONFIG=str(root / "mock-ssh-config"), STAGE=
+           "/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+           HELPER="enable-test-vps-locationiq.py",
+           MODE="locationiq-recover-v3-stopped-off",
+           CHILD_PID=str(child_pid_file), SSH_LOG=str(ssh_log))
+env.update(MOCK_HANG="1", MOCK_LOG=str(root / "mock.log"),
+           MOCK_REMOTE=str(root / "remote"), MOCK_FAIL="none",
+           FIXTURE_STAGE="/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+Path(env["MOCK_REMOTE"]).mkdir()
+for name in ("BASH_FUNC_ssh%%", "BASH_FUNC_timeout%%"):
+    env.pop(name, None)
+started = time.monotonic()
+result = subprocess.run(["bash", str(root / "cleanup-fast.sh")],
+                        env=env, capture_output=True, timeout=8)
+elapsed = time.monotonic() - started
+assert child_pid_file.is_file(), (
+    result.returncode, elapsed, result.stdout, result.stderr)
+assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+assert elapsed < 5, elapsed
+command = ssh_log.read_text()
+stage = "/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+assert f"rm -f -- '{stage}/enable-test-vps-locationiq.py'" in command
+assert f"'{stage}/test_vps_file_trust.py' && rmdir -- '{stage}'" in command
+assert "rm -rf" not in command
+pid = int(child_pid_file.read_text())
+proc_stat = Path(f"/proc/{pid}/stat")
+if proc_stat.exists():
+    assert proc_stat.read_text().split()[2] == "Z", "timeout left descendant running"
+print("workflow cleanup process-group timeout passed")
+PY_CLEANUP_TIMEOUT
 
 # Execute the workflow's result parser against valid and malformed result records.
 awk '
@@ -436,6 +509,28 @@ export -f ssh scp timeout
 export FIXTURE_STAGE=/opt/meet-backend/.timepad-token-config.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export FIXTURE_KEY=MOCK-KEY-NOT-A-REAL-SECRET-123
 export SSH_CONFIG="$TMP/mock-ssh-config"
+python3 - "$TMP/fake-bin/ssh" <<'PY_FAKE_SSH'
+from pathlib import Path
+import sys
+
+Path(sys.argv[1]).write_text("""#!/bin/bash
+if [ "${MOCK_HANG:-0}" = 1 ]; then
+  trap '' TERM
+  sleep 30 &
+  child=$!
+  printf '%s\\n' "$child" >"$CHILD_PID"
+  printf '%s\\n' "$child" >"$SSH_LOG"
+  wait "$child"
+fi
+command=${!#}
+echo cleanup >>"$MOCK_LOG"
+[ "$MOCK_FAIL" != cleanup ] || exit 43
+command=${command//"$FIXTURE_STAGE"/"$MOCK_REMOTE"}
+bash -c "$command"
+""")
+PY_FAKE_SSH
+chmod 700 "$TMP/fake-bin/ssh"
+export PATH="$TMP/fake-bin:$PATH" MOCK_HANG=0
 touch "$SSH_CONFIG"
 
 for mode in timepad-token locationiq-diagnostic locationiq-delivery-off locationiq-enable-only; do

@@ -1224,6 +1224,8 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.fail_up_after_recreate = False
         self.no_backend_after_up = False
         self.old_only_after_up = False
+        self.late_backend_after_failure_discovery = False
+        self.late_backend_discovered = False
         self.old_running_after_up = False
         self.old_inspects = 0
         self.advance_after_inspect = 0
@@ -1237,6 +1239,7 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.replacement_inspects = 0
         self.clock_value = 1000.0
         self.failure_inspects = 0
+        self.backend_enumerations = 0
         self.failures = {}
         self.extra_backend_ids = []
         self.enumeration_error = False
@@ -1274,8 +1277,14 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             if "label=com.docker.compose.service=postgres" in arguments:
                 return (self.fixture.postgres_id + "\n").encode()
             if "label=com.docker.compose.service=backend" in arguments:
+                self.backend_enumerations += 1
                 if self.enumeration_error:
                     raise tool.Rejected("backend_enumeration_timeout")
+                if self.late_backend_after_failure_discovery and self.recreated:
+                    if not self.late_backend_discovered:
+                        self.late_backend_discovered = True
+                        return b""
+                    return (self.fixture.new_id + "\n").encode()
                 if self.no_backend_after_up and self.recreated:
                     return b""
                 if self.old_only_after_up and self.recreated:
@@ -2268,6 +2277,21 @@ class RecoveryExecutionTests(unittest.TestCase):
                              for call in fixture.commands.log))
         self.assertEqual(fixture.commands.stopped_ids, [])
 
+    def test_consumed_record_durable_then_pre_rename_failure_never_publishes_or_ups(self):
+        fixture = self.fixture(old_ports={})
+        def fail_before_rename(*_args, **_kwargs):
+            raise OSError("injected crash boundary after durable consume")
+        with patch.object(tool.os, "replace", side_effect=fail_before_rename):
+            result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["consumed"], "consumed")
+        self.assertEqual(result["published"], "unknown")
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+        self.assertTrue((fixture.state / tool.RECOVERY_RECORD).is_file())
+        self.assertFalse(fixture.commands.stopped_ids)
+        self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture.commands.log))
     def test_failure_entry_reaps_before_prepublication_eligibility_guard(self):
         fixture = self.fixture(old_ports={})
         recovery = fixture.recovery
@@ -2419,6 +2443,31 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertTrue(child.stdin.closed)
         self.assertIsNone(commands.child)
 
+    def test_each_failure_step_budget_reaps_child_within_its_total_cap(self):
+        for total_cap, cleanup_reserve in ((2, 1), (3, 2), (20, 2), (2, 1)):
+            with self.subTest(total_cap=total_cap, cleanup_reserve=cleanup_reserve):
+                now = [50.0]
+                commands = tool.RecoveryCommands(clock=lambda: now[0])
+                commands.end = commands.phase_end = 100.0
+                child = Mock(pid=4321)
+                child.stdout = io.BytesIO()
+                child.stdin = io.BytesIO()
+                commands.child = child
+                def fail_run(_arguments, *, cap, **_kwargs):
+                    self.assertEqual(cap, total_cap - cleanup_reserve)
+                    now[0] += 0.25
+                    raise tool.Rejected("step_error")
+                with patch.object(commands, "run", side_effect=fail_run), \
+                        patch.object(tool.os, "killpg",
+                                     side_effect=[None, ProcessLookupError()]):
+                    with self.assertRaises(tool.Rejected):
+                        commands.failure_step(
+                            ["docker", "inspect", "a" * 64], total_cap,
+                            cleanup_reserve=cleanup_reserve)
+                child.wait.assert_called_once()
+                self.assertLessEqual(now[0] - 50.0, total_cap)
+                self.assertIsNone(commands.child)
+
     def test_ambiguous_up_old_only_and_empty_are_unknown_without_rescan(self):
         old_only = self.fixture(old_ports={})
         old_only.commands.fail_up_after_recreate = True
@@ -2442,6 +2491,23 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertEqual(empty.commands.stopped_ids, [])
         self.assertEqual(sum(call[0] == "failure_step" and call[1][:2] == ["docker", "ps"]
                              for call in empty.commands.log), 1)
+
+    def test_late_daemon_completion_after_empty_discovery_is_unknown_without_rescan(self):
+        fixture = self.fixture(old_ports={})
+        fixture.commands.fail_up_after_recreate = True
+        fixture.commands.late_backend_after_failure_discovery = True
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["failure_stage"], "up_completion_unknown")
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(fixture.commands.stopped_ids, [])
+        failure_discoveries = [call for call in fixture.commands.log
+                               if call[0] == "failure_step"
+                               and call[1][:2] == ["docker", "ps"]]
+        self.assertEqual(len(failure_discoveries), 1)
+        self.assertTrue(fixture.commands.late_backend_discovered)
+        self.assertEqual(sum(isinstance(call[0], list) and call[0][:1] == ["bash"]
+                             for call in fixture.commands.log), 1)
 
     def test_ambiguous_up_ownership_matrix_never_stops_unproved_candidate(self):
         cases = {
