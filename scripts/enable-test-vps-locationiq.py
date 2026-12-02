@@ -978,6 +978,14 @@ def _recovery_identity_env(items, code):
     return values
 
 
+def _recovery_model_environment(value, code):
+    value = _recovery_object(value, code)
+    if any(not isinstance(name, str) or not isinstance(item, str)
+           or off.ambiguous(name, item) for name, item in value.items()):
+        raise Rejected(code)
+    return value
+
+
 def _recovery_ports(service):
     ports = _recovery_list(service.get("ports", []), "unsupported_ports")
     if len(ports) != 1:
@@ -1451,11 +1459,12 @@ def _recovery_projection(record, *, stopped, model, image, config_hash, flag, al
                        "Hostname", "missing_hostname")
     return {
         "id": record["Id"], "created": record["Created"], "created_time": created,
-        "name": record["Name"], "image": record["Image"], "image_ref": config["Image"],
+        "name": record["Name"], "image": record["Image"],
+        "image_ref": record["Config"]["Image"],
         "env": config_env, "labels": labels_copy, "replace": replace,
         "working_dir": workdir, "config_files": files, "host": host,
         "config": config_copy, "mounts": mounts, "network": network_copy,
-        "hostname": hostname, "network_id": endpoint["NetworkID"],
+        "hostname": record["Config"]["Hostname"], "network_id": endpoint["NetworkID"],
         "state": state,
     }
 
@@ -1672,7 +1681,7 @@ class StoppedV3Recovery(Activation):
         self.service, self.default_network, self.aliases, self.port, self.memory = \
             _recovery_model(self.model)
         # Ensure the resolved ON model contains the existing unique key/flag.
-        resolved_env = _recovery_identity_env(
+        resolved_env = _recovery_model_environment(
             self.service.get("environment"), "invalid_model_env")
         if (resolved_env.get("GEOCODER_ENABLED") != "true"
                 or resolved_env.get("LOCATIONIQ_KEY") != self.key):
@@ -1904,6 +1913,7 @@ class StoppedV3Recovery(Activation):
                 or old["name"] != new["name"] or old["network_id"] != new["network_id"]
                 or old["host"] != new["host"] or old["mounts"] != new["mounts"]
                 or old["config"] != new["config"] or old["labels"] != new["labels"]
+                or old["network"] != new["network"]
                 or old["working_dir"] != new["working_dir"]
                 or old["config_files"] != new["config_files"]):
             raise Rejected("semantic_configuration_changed")
@@ -1966,7 +1976,8 @@ class StoppedV3Recovery(Activation):
         return common["id"], record["State"]["Running"] is True, True
 
     def _failure_stop(self, deadline):
-        if not self.lock_held or self.published_state != "published":
+        if (not self.lock_held or self.published_state not in ("published", "unknown")
+                or self.consumed_state == "not_consumed"):
             return
         if not isinstance(self.commands, RecoveryCommands):
             self.stop = "unknown"

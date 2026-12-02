@@ -6,6 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import copy
+from datetime import timedelta
 import hashlib
 import importlib.util
 import io
@@ -18,6 +19,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -914,6 +916,841 @@ class RecoveryAdmissionTests(unittest.TestCase):
             with self.subTest(ids=ids, record=record), self.assertRaises(tool.Rejected):
                 recovery._stop_target(ids, record, discovery_wall=upper_wall,
                                       discovery_mono=102.0)
+
+
+class RecoveryFixture:
+    def __init__(self, *, failure=None, old_ports=None, new_mutation=None,
+                 custom_aliases=(), hostname=None, postgres_change_on_up=False,
+                 staged_tool_change_on_up=False):
+        self.temporary = tempfile.TemporaryDirectory(dir="/root")
+        self.home = Path(self.temporary.name)
+        self.root, self.state, self.runtime, self.stage = [
+            self.home / name for name in ("root", "state", "runtime", "stage")]
+        for directory in (self.root, self.state, self.runtime, self.stage):
+            directory.mkdir(mode=0o700)
+        self.old_id = "a" * 64
+        self.new_id = "b" * 64
+        self.postgres_id = "c" * 64
+        self.key = KEY
+        self.env_bytes = (
+            f"BACKEND_IMAGE={tool.IMAGE}@{tool.RECOVERY_DIGEST}\n"
+            f"BACKEND_REVISION={tool.RECOVERY_SOURCE}\n"
+            f"BACKEND_VERSION={tool.RECOVERY_VERSION}\n"
+            f"LOCATIONIQ_KEY={self.key}\n"
+            "GEOCODER_ENABLED=true\nTIMEPAD_ENABLED=true\n"
+            "INGESTION_ENABLED=true\nNONSECRET_ENV_FILE_VALUE=fixture-value\n"
+        ).encode()
+        self.env_path = self.root / ".env.production"
+        write(self.env_path, self.env_bytes)
+        write(self.state / ".deploy.lock", b"")
+        deployment = self.state / (tool.RECOVERY_RUN_KEY + "-final-deploy")
+        deployment.mkdir(mode=0o700)
+        write(deployment / "terminal.json", json.dumps({
+            "schemaVersion": 1, "runKey": tool.RECOVERY_RUN_KEY,
+            "outcome": "committed"}).encode())
+        write(deployment / "config.env.target", self.env_bytes)
+        self.compose_bytes = b"reviewed incident compose fixture\n"
+        for active, snapshot in (("active-compose.yml", "config.base-compose.yml"),
+                                 ("active-runtime.override.yml",
+                                  "target-runtime.override.yml")):
+            write(self.runtime / active, self.compose_bytes)
+            write(deployment / snapshot, self.compose_bytes)
+        for name in ("production-compose.sh", "enable-test-vps-locationiq.py",
+                     "configure-test-vps-locationiq.py", "test_vps_file_trust.py"):
+            write(self.stage / name, Path(__file__).with_name(name).read_bytes())
+        self.old_ports = old_ports
+        self.new_mutation = new_mutation
+        self.custom_aliases = list(custom_aliases)
+        self.hostname = hostname
+        self.postgres_change_on_up = postgres_change_on_up
+        self.staged_tool_change_on_up = staged_tool_change_on_up
+        self.failure = failure
+        now = tool.datetime.now(tool.timezone.utc).replace(microsecond=0)
+        admission = {
+            "incident": tool.RECOVERY_INCIDENT,
+            "failure_evidence_sha256": tool.RECOVERY_EVIDENCE,
+            "backend_id": self.old_id,
+            "created_at": "2026-12-01T22:30:00Z",
+            "admitted_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_at": (now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self.admission = json.dumps(admission, separators=(",", ":")).encode()
+        self.commands = RecoveryFakeCommands(self)
+        self.recovery = tool.StoppedV3Recovery(
+            source=tool.RECOVERY_SOURCE, digest=tool.RECOVERY_DIGEST,
+            image_id=tool.RECOVERY_IMAGE_ID, version=tool.RECOVERY_VERSION,
+            run_key=tool.RECOVERY_RUN_KEY, tooling_sha="d" * 40,
+            run_id="123456", run_attempt="1", admission=self.admission,
+            root=self.root, state=self.state, runtime=self.runtime, stage=self.stage,
+            commands=self.commands)
+
+    def close(self):
+        self.temporary.cleanup()
+
+    def model(self, env_path):
+        env = tool.env_file(Path(env_path).read_bytes())
+        service = {
+            "image": tool.IMAGE + "@" + tool.RECOVERY_DIGEST,
+            "pull_policy": "never",
+            "environment": env,
+            "user": "10001:10001",
+            "tmpfs": ["/tmp"],
+            "read_only": True,
+            "init": True,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "restart": "unless-stopped",
+            "mem_limit": "512m",
+            "logging": {"driver": "local", "options": {"max-size": "10m"}},
+            "volumes": [{"type": "volume", "source": "uploads_data",
+                         "target": "/data/uploads"}],
+            "ports": [{"target": 8080, "published": "8080",
+                       "host_ip": "127.0.0.1"}],
+        }
+        if self.custom_aliases:
+            service["networks"] = {"default": {"aliases": list(self.custom_aliases)}}
+        if self.hostname is not None:
+            service["hostname"] = self.hostname
+        return {
+            "name": "meet-production",
+            "services": {"backend": service, "postgres": {"image": "postgres:16"}},
+            "networks": {"default": {"name": tool.RECOVERY_NETWORK}},
+            "volumes": {
+                "postgres_data": {"name": "meet-production_postgres_data"},
+                "uploads_data": {"name": "meet-production_uploads_data"},
+            },
+        }
+
+    def image_record(self):
+        return {
+            "Id": tool.RECOVERY_IMAGE_ID,
+            "Config": {
+                "Env": ["PATH=/usr/bin", "JAVA_TOOL_OPTIONS=" + tool.off.DEFAULT_JAVA_OPTIONS],
+                "User": "10001:10001",
+                "Entrypoint": ["java", "-jar", "app.jar"],
+                "Cmd": None,
+                "WorkingDir": "/app",
+                "Healthcheck": {"Test": ["CMD", "curl", "--fail", "http://localhost:8080/health"],
+                                "Interval": 30_000_000_000, "Timeout": 10_000_000_000,
+                                "Retries": 3},
+                "ExposedPorts": {"8080/tcp": {}},
+                "Labels": {
+                    "org.opencontainers.image.revision": tool.RECOVERY_SOURCE,
+                    "org.opencontainers.image.version": tool.RECOVERY_VERSION,
+                    "org.opencontainers.image.source": tool.SOURCE,
+                },
+            },
+        }
+
+    def backend_record(self, *, new=False, stopped_ports=None):
+        cid = self.new_id if new else self.old_id
+        values = {item.split("=", 1)[0]: item.split("=", 1)[1]
+                  for item in self.image_record()["Config"]["Env"]}
+        values.update(self.model(self.env_path)["services"]["backend"]["environment"])
+        if new:
+            values["GEOCODER_ENABLED"] = "false"
+        config_hash = OFF_HASH if new else ON_HASH
+        labels = {
+            "com.docker.compose.project": "meet-production",
+            "com.docker.compose.service": "backend",
+            "com.docker.compose.container-number": "1",
+            "com.docker.compose.oneoff": "False",
+            "com.docker.compose.config-hash": config_hash,
+            "com.docker.compose.project.working_dir": "/opt/meet-backend",
+            "com.docker.compose.project.config_files": "/opt/meet-backend/compose.yml",
+            "org.opencontainers.image.revision": tool.RECOVERY_SOURCE,
+            "org.opencontainers.image.version": tool.RECOVERY_VERSION,
+            "org.opencontainers.image.source": tool.SOURCE,
+            "custom.fixture": "unchanged",
+        }
+        if new:
+            labels["com.docker.compose.replace"] = self.old_id
+        host = {
+            "ReadonlyRootfs": True, "Init": True, "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"], "Tmpfs": {"/tmp": ""},
+            "Memory": 536870912,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "LogConfig": {"Type": "local", "Config": {"max-size": "10m"}},
+            "PortBindings": {"8080/tcp": [
+                {"HostIp": "127.0.0.1", "HostPort": "8080"}]},
+            "NetworkMode": tool.RECOVERY_NETWORK,
+            "Privileged": False, "PublishAllPorts": False, "CapAdd": [],
+            "Devices": [], "DeviceRequests": [], "DeviceCgroupRules": [],
+            "Dns": [], "DnsOptions": [], "DnsSearch": [], "ExtraHosts": [],
+            "GroupAdd": [], "Links": [], "VolumesFrom": [], "Sysctls": {},
+            "StorageOpt": {}, "PidMode": "", "UTSMode": "", "UsernsMode": "",
+            "IpcMode": "private", "UnknownHostSentinel": {"typed": "preserved"},
+        }
+        network = {
+            "NetworkID": "e" * 64,
+            "IPAMConfig": None, "Links": None, "DriverOpts": None,
+            "Aliases": ["backend", "meet-production-backend-1",
+                        *self.custom_aliases, cid, cid[:12]],
+            "DNSNames": ["backend", "meet-production-backend-1",
+                         *self.custom_aliases, cid, cid[:12]],
+            "EndpointID": ("f" if new else "9") * 64,
+            "IPAddress": "172.20.0.3" if new else "172.20.0.2",
+            "IPPrefixLen": 16, "Gateway": "172.20.0.1",
+            "MacAddress": "02:42:ac:14:00:03" if new else "02:42:ac:14:00:02",
+            "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "IPv6Gateway": "",
+            "UnknownEndpointSentinel": {"typed": "preserved"},
+        }
+        projection_ports = ({"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]}
+                            if new else stopped_ports)
+        record = {
+            "Id": cid,
+            "Created": (self.commands.new_created if new else "2026-12-01T22:30:00Z"),
+            "Name": "/meet-production-backend-1",
+            "Image": tool.RECOVERY_IMAGE_ID,
+            "Config": {
+                "Image": tool.IMAGE + "@" + tool.RECOVERY_DIGEST,
+                "User": "10001:10001",
+                "Entrypoint": ["java", "-jar", "app.jar"], "Cmd": None,
+                "WorkingDir": "/app", "Healthcheck": copy.deepcopy(
+                    self.image_record()["Config"]["Healthcheck"]),
+                "ExposedPorts": {"8080/tcp": {}},
+                "Env": [name + "=" + value for name, value in values.items()],
+                "Labels": labels, "Hostname": self.hostname or cid[:12],
+                "UnknownConfigSentinel": {"typed": "preserved"},
+            },
+            "State": {
+                "Status": "running" if new else "exited",
+                "Running": new, "Paused": False, "Restarting": False, "Dead": False,
+                "OOMKilled": False, "Error": "", "RemovalInProgress": False,
+                "Health": {"Status": "healthy"} if new else {"Status": "unhealthy"},
+                "StartedAt": "2026-12-02T08:00:00Z" if new else "2026-12-01T22:30:00Z",
+                "FinishedAt": "" if new else "2026-12-01T22:40:00Z",
+            },
+            "HostConfig": host,
+            "Mounts": [
+                {"Type": "volume", "Name": "meet-production_uploads_data",
+                 "Source": "/var/lib/docker/volumes/meet-production_uploads_data/_data",
+                 "Destination": "/data/uploads", "Driver": "local", "Mode": "z",
+                 "RW": True, "Propagation": ""},
+                {"Type": "tmpfs", "Name": "", "Source": "", "Destination": "/tmp",
+                 "Driver": "", "Mode": "", "RW": True, "Propagation": ""},
+            ],
+            "NetworkSettings": {
+                "Ports": projection_ports,
+                "Networks": {tool.RECOVERY_NETWORK: network},
+                "SandboxID": ("8" if new else "") * 64,
+                "SandboxKey": "/var/run/docker/netns/123456789abc" if new else "",
+                "UnknownNetworkSetting": {"typed": "preserved"},
+            },
+        }
+        if new and self.new_mutation:
+            self.new_mutation(record)
+        return record
+
+    def postgres_record(self):
+        started = ("2026-12-02T08:01:00Z"
+                   if self.commands.recreated and self.postgres_change_on_up
+                   else "2026-12-01T20:00:00Z")
+        return {
+            "Id": self.postgres_id, "Image": "sha256:" + "7" * 64,
+            "Config": {"Env": ["POSTGRES_DB=meet"], "Labels": {
+                "com.docker.compose.project": "meet-production",
+                "com.docker.compose.service": "postgres",
+                "fixture": "preserved",
+            }},
+            "HostConfig": {"ReadonlyRootfs": False, "Memory": 1024},
+            "State": {"Running": True, "Health": {"Status": "healthy"},
+                      "StartedAt": started},
+            "Mounts": [{"Type": "volume", "Name": "meet-production_postgres_data",
+                        "Source": "/var/lib/docker/volumes/meet-production_postgres_data/_data",
+                        "Destination": "/var/lib/postgresql/data", "RW": True}],
+            "NetworkSettings": {"Ports": {"5432/tcp": None}},
+        }
+
+
+class RecoveryFakeCommands(tool.RecoveryCommands):
+    def __init__(self, fixture):
+        self.fixture = fixture
+        self.log = []
+        self.recreated = False
+        self.stopped_ids = []
+        self.fail_up_after_recreate = False
+        self.no_backend_after_up = False
+        self.advance_after_inspect = 0
+        self.stop_error = False
+        self.inspect_error_after_stop = False
+        self.clock_offset = 0.0
+        self.failure_inspects = 0
+        self.failures = {}
+        self.new_created = "2026-12-02T08:00:00.000000Z"
+        super().__init__(clock=lambda: time.monotonic() + self.clock_offset)
+
+    def reap_by(self, deadline):
+        self.log.append(("reap_by", deadline))
+
+    def run(self, arguments, cap=10, stdin=None, extra_env=None, before_start=None):
+        self.log.append((list(arguments), cap, stdin, extra_env))
+        fail_key = self.failures.get(tuple(arguments[:3]))
+        if fail_key:
+            raise tool.Rejected(fail_key)
+        if arguments[:3] == ["docker", "image", "inspect"]:
+            return json.dumps([self.fixture.image_record()]).encode()
+        if arguments[:2] == ["docker", "compose"]:
+            if arguments[-2:] == ["--hash", "backend"]:
+                model = json.loads(stdin)
+                flag = model["services"]["backend"]["environment"]["GEOCODER_ENABLED"]
+                return ("backend " + (ON_HASH if flag == "true" else OFF_HASH) + "\n").encode()
+            env_path = arguments[arguments.index("--env-file") + 1]
+            return json.dumps(self.fixture.model(env_path)).encode()
+        if arguments[:2] == ["docker", "ps"]:
+            if "label=com.docker.compose.service=postgres" in arguments:
+                return (self.fixture.postgres_id + "\n").encode()
+            if "label=com.docker.compose.service=backend" in arguments:
+                if self.no_backend_after_up and self.recreated:
+                    return b""
+                if self.stopped_ids:
+                    return b""
+                if self.recreated:
+                    return (self.fixture.new_id + "\n").encode()
+                return (self.fixture.old_id + "\n").encode()
+        if arguments[:2] == ["docker", "inspect"]:
+            cid = arguments[2]
+            if self.inspect_error_after_stop and self.stopped_ids and cid in self.stopped_ids:
+                raise tool.Rejected("stop_readback_timeout")
+            if cid == self.fixture.postgres_id:
+                record = self.fixture.postgres_record()
+            elif cid == self.fixture.old_id:
+                record = self.fixture.backend_record(
+                    stopped_ports=self.fixture.old_ports)
+            else:
+                record = self.fixture.backend_record(new=True)
+                if cid in self.stopped_ids:
+                    record["State"].update({
+                        "Status": "exited", "Running": False, "Paused": False,
+                        "Restarting": False, "Dead": False,
+                    })
+            return json.dumps([record]).encode()
+        if arguments[:1] == ["bash"]:
+            if arguments[2:] == WRAPPER:
+                if before_start:
+                    before_start()
+                self.recreated = True
+                self.new_created = tool.datetime.now(tool.timezone.utc).isoformat(
+                    timespec="microseconds").replace("+00:00", "Z")
+                if self.fixture.staged_tool_change_on_up:
+                    path = self.fixture.stage / "production-compose.sh"
+                    path.write_bytes(path.read_bytes() + b"\n# fixture drift\n")
+                if self.fail_up_after_recreate:
+                    raise tool.Rejected("up_completion_unknown")
+                return b""
+        if arguments[:4] == ["docker", "stop", "--time", "10"]:
+            if self.stop_error:
+                raise tool.Rejected("stop_timeout")
+            self.stopped_ids.append(arguments[4])
+            return b""
+        raise AssertionError(f"unmodeled recovery command: {arguments!r}")
+
+    def failure_step(self, arguments, total_cap, *, cleanup_reserve=1):
+        self.log.append(("failure_step", list(arguments), total_cap, cleanup_reserve))
+        result = self.run(arguments, cap=total_cap - cleanup_reserve)
+        if arguments[:2] == ["docker", "inspect"] and self.advance_after_inspect:
+            self.clock_offset += self.advance_after_inspect
+            self.advance_after_inspect = 0
+        return result
+
+
+class RecoveryExecutionTests(unittest.TestCase):
+    def fixture(self, **kwargs):
+        fixture = RecoveryFixture(**kwargs)
+        self.addCleanup(fixture.close)
+        return fixture
+
+    def projections(self, fixture):
+        recovery = fixture.recovery
+        recovery._load_admission()
+        candidate_model = copy.deepcopy(recovery.model)
+        candidate_model["services"]["backend"]["environment"]["GEOCODER_ENABLED"] = "false"
+        recovery.candidate_model = candidate_model
+        recovery.candidate_hash = OFF_HASH
+        replacement = fixture.backend_record(new=True)
+        projection = tool._recovery_projection(
+            replacement, stopped=False, model=candidate_model, image=recovery.image,
+            config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory)
+        recovery._compare_recovery(recovery.old_projection, projection)
+        return recovery.old_projection, replacement, candidate_model, recovery
+
+    def admitted_projection_pair(self, fixture):
+        recovery = fixture.recovery
+        recovery._load_admission()
+        candidate_model = copy.deepcopy(recovery.model)
+        candidate_model["services"]["backend"]["environment"]["GEOCODER_ENABLED"] = "false"
+        recovery.candidate_model = candidate_model
+        recovery.candidate_hash = OFF_HASH
+        replacement = fixture.backend_record(new=True)
+        projection = tool._recovery_projection(
+            replacement, stopped=False, model=candidate_model, image=recovery.image,
+            config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory)
+        recovery._compare_recovery(recovery.old_projection, projection)
+        return recovery.old_projection, replacement, candidate_model, recovery
+
+    def test_complete_recovery_preserves_state_and_performs_one_exact_up(self):
+        fixture = self.fixture(old_ports={})
+        before = fixture.env_path.read_bytes()
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "committed")
+        self.assertEqual(result["consumed"], "consumed")
+        self.assertEqual(result["published"], "published")
+        self.assertTrue(result["geocoder_off"])
+        self.assertTrue(result["healthy"])
+        self.assertTrue(result["postgres_preserved"])
+        self.assertEqual(fixture.env_path.read_bytes(),
+                         before.replace(b"GEOCODER_ENABLED=true\n",
+                                        b"GEOCODER_ENABLED=false\n"))
+        backend_up = [call for call in fixture.commands.log
+                      if isinstance(call[0], list) and call[0][:1] == ["bash"]
+                      and call[0][2:] == WRAPPER]
+        self.assertEqual(len(backend_up), 1)
+        self.assertEqual(backend_up[0][0][2:], WRAPPER)
+        record = fixture.state / tool.RECOVERY_RECORD
+        self.assertTrue(record.is_file())
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(record.read_bytes())["old_backend_id"], fixture.old_id)
+        self.assertFalse(list(fixture.root.glob(".locationiq-recovery-*")))
+        postgres_calls = [call for call in fixture.commands.log
+                          if isinstance(call[0], list) and call[0][:2] == ["docker", "inspect"]
+                          and call[0][2] == fixture.postgres_id]
+        self.assertGreaterEqual(len(postgres_calls), 2)
+
+    def test_successful_replay_is_consumed_and_cannot_publish_or_up_again(self):
+        fixture = self.fixture(old_ports={})
+        first = fixture.recovery.execute()
+        self.assertEqual(first["outcome"], "committed")
+        writes_before = fixture.env_path.read_bytes()
+        up_count = len([call for call in fixture.commands.log
+                        if isinstance(call[0], list) and call[0][:1] == ["bash"]
+                        and call[0][2:] == WRAPPER])
+        replay = tool.StoppedV3Recovery(
+            source=tool.RECOVERY_SOURCE, digest=tool.RECOVERY_DIGEST,
+            image_id=tool.RECOVERY_IMAGE_ID, version=tool.RECOVERY_VERSION,
+            run_key=tool.RECOVERY_RUN_KEY, tooling_sha="d" * 40,
+            run_id="123457", run_attempt="1", admission=fixture.admission,
+            root=fixture.root, state=fixture.state, runtime=fixture.runtime,
+            stage=fixture.stage, commands=fixture.commands)
+        result = replay.execute()
+        self.assertEqual(result["outcome"], "rejected")
+        self.assertEqual(result["consumed"], "not_consumed")
+        self.assertEqual(fixture.env_path.read_bytes(), writes_before)
+        self.assertEqual(len([call for call in fixture.commands.log
+                              if isinstance(call[0], list) and call[0][:1] == ["bash"]
+                              and call[0][2:] == WRAPPER]), up_count)
+
+    def test_stopped_live_ports_variants_accept_but_contradiction_rejects_prewrite(self):
+        accepted = (None, {}, {"8080/tcp": None}, {"8080/tcp": []})
+        for ports in accepted:
+            fixture = self.fixture(old_ports=ports)
+            try:
+                # Exercise the complete stopped admission and mutation path, not only shape.
+                self.assertEqual(fixture.recovery.execute()["outcome"], "committed")
+            finally:
+                fixture.close()
+        fixture = self.fixture(old_ports={"8080/tcp": [
+            {"HostIp": "0.0.0.0", "HostPort": "8080"}]})
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "rejected")
+        self.assertEqual(result["published"], "not_published")
+        self.assertEqual(fixture.env_path.read_bytes(), fixture.env_bytes)
+        self.assertFalse(fixture.commands.recreated)
+
+    def test_replacement_drift_rejects_after_publication_and_keeps_off(self):
+        fixture = self.fixture(old_ports={},
+                               new_mutation=lambda record:
+                               record["HostConfig"].update(Privileged=True))
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["published"], "published")
+        self.assertEqual(fixture.env_path.read_bytes().splitlines()[-4], b"GEOCODER_ENABLED=false")
+        self.assertEqual(len([call for call in fixture.commands.log
+                              if isinstance(call[0], list) and call[0][:1] == ["bash"]
+                              and call[0][2:] == WRAPPER]), 1)
+
+    def test_table_driven_preserved_runtime_mutations_stop_only_owned_replacement(self):
+        def mutate(path, value):
+            def change(record):
+                target = record
+                for segment in path[:-1]:
+                    target = target[segment]
+                target[path[-1]] = value
+            return change
+
+        cases = {
+            "host-readonly": mutate(("HostConfig", "ReadonlyRootfs"), False),
+            "host-unknown-sentinel": mutate(
+                ("HostConfig", "UnknownHostSentinel"), {"typed": "drift"}),
+            "config-unknown-sentinel": mutate(
+                ("Config", "UnknownConfigSentinel"), {"typed": "drift"}),
+            "ordinary-label": mutate(("Config", "Labels", "custom.fixture"), "drift"),
+            "port-binding": mutate(("HostConfig", "PortBindings"), {}),
+            "mount-source": mutate(
+                ("Mounts", 0, "Source"), "/other/uploads"),
+            "network-id": mutate(
+                ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "NetworkID"),
+                "d" * 64),
+            "endpoint-ipam": mutate(
+                ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK,
+                 "IPAMConfig"), {"IPv4Address": "172.20.0.8"}),
+            "endpoint-links": mutate(
+                ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Links"),
+                ["foreign"]),
+            "endpoint-driver-options": mutate(
+                ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "DriverOpts"),
+                {"custom": "value"}),
+            "alias-dropped": mutate(
+                ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Aliases"),
+                ["meet-production-backend-1", "b" * 64, "b" * 12]),
+            "legacy-network-field": mutate(
+                ("NetworkSettings", "UnknownNetworkSetting"), None),
+            "unrelated-env": mutate(
+                ("Config", "Env"), ["GEOCODER_ENABLED=false", "LOCATIONIQ_KEY=other"]),
+        }
+        for name, mutation in cases.items():
+            fixture = self.fixture(old_ports={}, new_mutation=mutation)
+            result = fixture.recovery.execute()
+            stop_commands = [call[0] for call in fixture.commands.log
+                             if isinstance(call[0], list) and call[0][:4] ==
+                             ["docker", "stop", "--time", "10"]]
+            with self.subTest(case=name):
+                self.assertEqual(result["outcome"], "manual_intervention_required")
+                self.assertEqual(result["published"], "published")
+                self.assertEqual(stop_commands, [
+                    ["docker", "stop", "--time", "10", fixture.new_id]])
+                self.assertEqual(result["stop"], "verified_stopped")
+                self.assertIn(b"GEOCODER_ENABLED=false", fixture.env_path.read_bytes())
+            fixture.close()
+
+    def test_complete_inspect_projection_rejects_one_field_drift_and_normalizes_only_permitted_order(self):
+        fixture = self.fixture(old_ports={})
+        old, replacement, model, recovery = self.projections(fixture)
+        baseline = tool._recovery_projection(
+            replacement, stopped=False, model=model, image=recovery.image,
+            config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory)
+        permutations = copy.deepcopy(replacement)
+        permutations["Config"]["Env"].reverse()
+        permutations["Mounts"].reverse()
+        endpoint = permutations["NetworkSettings"]["Networks"][tool.RECOVERY_NETWORK]
+        endpoint["Aliases"].reverse()
+        endpoint["DNSNames"].reverse()
+        self.assertEqual(tool._recovery_projection(
+            permutations, stopped=False, model=model, image=recovery.image,
+            config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory), baseline)
+        host_mutations = {
+            "ReadonlyRootfs": False, "Init": False, "CapDrop": [],
+            "SecurityOpt": [], "Tmpfs": {}, "Memory": 1,
+            "RestartPolicy": {"Name": "always", "MaximumRetryCount": 0},
+            "LogConfig": {"Type": "other", "Config": {}}, "PortBindings": {},
+            "NetworkMode": "bridge", "Privileged": True, "PublishAllPorts": True,
+            "CapAdd": ["ALL"], "Devices": ["/dev/null"], "DeviceRequests": [{"Count": 1}],
+            "DeviceCgroupRules": ["c 1:3 rwm"], "Dns": ["8.8.8.8"],
+            "DnsOptions": ["ndots:1"], "DnsSearch": ["invalid"],
+            "ExtraHosts": ["host:127.0.0.1"], "GroupAdd": ["0"],
+            "Links": ["foreign"], "VolumesFrom": ["foreign"],
+            "Sysctls": {"net.ipv4.ip_forward": "1"}, "StorageOpt": {"size": "1G"},
+            "PidMode": "host", "UTSMode": "host", "UsernsMode": "host",
+            "IpcMode": "host", "UnknownHostSentinel": {"typed": "drift"},
+        }
+        cases = []
+        for field, value in host_mutations.items():
+            cases.append((f"HostConfig.{field}",
+                          ("HostConfig", field), value))
+        cases.extend((
+            ("Config.ordinary-label", ("Config", "Labels", "custom.fixture"), "drift"),
+            ("Config.unclassified-field", ("Config", "UnknownConfigSentinel", "typed"), "drift"),
+            ("NetworkSettings.legacy-field",
+             ("NetworkSettings", "UnknownNetworkSetting", "typed"), "drift"),
+            ("endpoint.NetworkID",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "NetworkID"), "d" * 64),
+            ("endpoint.IPAMConfig",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPAMConfig"),
+             {"IPv4Address": "172.20.0.8"}),
+            ("endpoint.Links",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Links"), ["foreign"]),
+            ("endpoint.DriverOpts",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "DriverOpts"),
+             {"foreign": "value"}),
+            ("endpoint.unclassified-field",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK,
+              "UnknownEndpointSentinel", "typed"), "drift"),
+            ("mount.Source", ("Mounts", 0, "Source"), "/other/uploads"),
+            ("mount.Driver", ("Mounts", 0, "Driver"), "foreign"),
+            ("mount.Mode", ("Mounts", 0, "Mode"), "rw"),
+            ("mount.Propagation", ("Mounts", 0, "Propagation"), "rshared"),
+            ("configured-port", ("HostConfig", "PortBindings"), {}),
+            ("runtime-port", ("NetworkSettings", "Ports"),
+             {"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}),
+            ("custom-alias-dropped",
+             ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Aliases"),
+             ["meet-production-backend-1", fixture.new_id, fixture.new_id[:12]]),
+        ))
+        for name, path, value in cases:
+            candidate = copy.deepcopy(replacement)
+            target = candidate
+            for segment in path[:-1]:
+                target = target[segment]
+            target[path[-1]] = value
+            with self.subTest(field=name), self.assertRaises(tool.Rejected):
+                projected = tool._recovery_projection(
+                    candidate, stopped=False, model=model, image=recovery.image,
+                    config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+                    port=recovery.port, memory=recovery.memory)
+                recovery._compare_recovery(old, projected)
+
+    def test_exhaustive_hostconfig_and_preserved_object_field_mutations(self):
+        fixture = self.fixture(old_ports={})
+        old, replacement, model, recovery = self.admitted_projection_pair(fixture)
+        host_mutations = {
+            "ReadonlyRootfs": False, "Init": False, "CapDrop": [],
+            "SecurityOpt": [], "Tmpfs": {}, "Memory": 1,
+            "RestartPolicy": {"Name": "always", "MaximumRetryCount": 0},
+            "LogConfig": {"Type": "json-file", "Config": {}},
+            "PortBindings": {}, "NetworkMode": "bridge",
+            "Privileged": True, "PublishAllPorts": True, "CapAdd": ["ALL"],
+            "Devices": ["/dev/null"], "DeviceRequests": [{"Count": -1}],
+            "DeviceCgroupRules": ["c 1:3 rwm"], "Dns": ["8.8.8.8"],
+            "DnsOptions": ["ndots:1"], "DnsSearch": ["invalid"],
+            "ExtraHosts": ["host:127.0.0.1"], "GroupAdd": ["0"],
+            "Links": ["foreign"], "VolumesFrom": ["foreign"],
+            "Sysctls": {"net.ipv4.ip_forward": "1"}, "StorageOpt": {"size": "1G"},
+            "PidMode": "host", "UTSMode": "host", "UsernsMode": "host",
+            "IpcMode": "host", "UnknownHostSentinel": {"typed": "drift"},
+        }
+        cases = [(("HostConfig", name), value) for name, value in host_mutations.items()]
+        cases.extend((
+            (("Config", "UnknownConfigSentinel", "typed"), "different"),
+            (("Config", "Labels", "custom.fixture"), "different"),
+            (("NetworkSettings", "UnknownNetworkSetting", "typed"), "different"),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK,
+              "UnknownEndpointSentinel", "typed"), "different"),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "NetworkID"), "d" * 64),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPAMConfig"),
+             {"IPv4Address": "172.20.0.8"}),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Links"), ["foreign"]),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "DriverOpts"),
+             {"foreign": "value"}),
+            (("Mounts", 0, "Source"), "/other/uploads"),
+            (("Mounts", 0, "Type"), "bind"),
+            (("Mounts", 0, "Name"), "other"),
+            (("Mounts", 0, "Destination"), "/different"),
+            (("Mounts", 0, "Driver"), "foreign"),
+            (("Mounts", 0, "Mode"), "rw"),
+            (("Mounts", 0, "RW"), False),
+            (("Mounts", 0, "Propagation"), "rshared"),
+            (("NetworkSettings", "Ports"),
+             {"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}),
+            (("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Aliases"),
+             ["meet-production-backend-1", fixture.new_id, fixture.new_id[:12]]),
+        ))
+        for path, value in cases:
+            candidate = copy.deepcopy(replacement)
+            target = candidate
+            for segment in path[:-1]:
+                target = target[segment]
+            target[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(tool.Rejected):
+                projected = tool._recovery_projection(
+                    candidate, stopped=False, model=model, image=recovery.image,
+                    config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+                    port=recovery.port, memory=recovery.memory)
+                recovery._compare_recovery(old, projected)
+
+    def test_stopped_ports_all_documented_variants_and_only_ports_are_optional(self):
+        variants = (None, {}, {"8080/tcp": None}, {"8080/tcp": []},
+                    {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]})
+        for ports in variants:
+            fixture = self.fixture(old_ports=ports)
+            _old, _record, _model, _recovery = self.projections(fixture)
+            fixture.close()
+        fixture = self.fixture(old_ports={})
+        old, replacement, model, recovery = self.projections(fixture)
+        record = fixture.backend_record(stopped_ports={})
+        for path in (("HostConfig", "ReadonlyRootfs"),
+                     ("NetworkSettings", "SandboxID"),
+                     ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "NetworkID")):
+            candidate = copy.deepcopy(record)
+            target = candidate
+            for segment in path[:-1]:
+                target = target[segment]
+            target.pop(path[-1])
+            with self.subTest(missing=path), self.assertRaises(tool.Rejected):
+                tool._recovery_projection(
+                    candidate, stopped=True, model=recovery.model, image=recovery.image,
+                    config_hash=ON_HASH, flag="true", aliases=recovery.aliases,
+                    port=recovery.port, memory=recovery.memory)
+        candidate = copy.deepcopy(record)
+        candidate["HostConfig"]["ReadonlyRootfs"] = None
+        with self.assertRaises(tool.Rejected):
+            tool._recovery_projection(
+                candidate, stopped=True, model=recovery.model, image=recovery.image,
+                config_hash=ON_HASH, flag="true", aliases=recovery.aliases,
+                port=recovery.port, memory=recovery.memory)
+
+    def test_permitted_generated_fields_and_custom_alias_are_individually_proved(self):
+        fixture = self.fixture(old_ports={}, custom_aliases=("fixture-api",),
+                               hostname="incident-backend")
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "committed")
+        self.assertTrue(result["healthy"])
+
+        no_replace = self.fixture(old_ports={}, new_mutation=lambda record:
+                                  record["Config"]["Labels"].pop(
+                                      "com.docker.compose.replace"))
+        self.assertEqual(no_replace.recovery.execute()["outcome"], "committed")
+
+    def test_required_paths_missing_null_and_missing_dns_drift_are_distinct(self):
+        fixture = self.fixture(old_ports={})
+        old, replacement, model, recovery = self.admitted_projection_pair(fixture)
+        paths = (
+            ("Config", "Env"), ("Config", "Labels"), ("Config", "Hostname"),
+            ("State", "Status"), ("State", "Running"), ("HostConfig", "Init"),
+            ("NetworkSettings", "Ports"), ("NetworkSettings", "Networks"),
+            ("NetworkSettings", "SandboxID"), ("NetworkSettings", "SandboxKey"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "NetworkID"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPAMConfig"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Links"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "DriverOpts"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "EndpointID"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPAddress"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPPrefixLen"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "Gateway"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "MacAddress"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "GlobalIPv6Address"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "GlobalIPv6PrefixLen"),
+            ("NetworkSettings", "Networks", tool.RECOVERY_NETWORK, "IPv6Gateway"),
+        )
+        for path in paths:
+            for value, delete in ((None, False), ("missing", True)):
+                if path[-1] in ("IPAMConfig", "Links", "DriverOpts") and not delete:
+                    value = {}
+                candidate = copy.deepcopy(replacement)
+                target = candidate
+                for segment in path[:-1]:
+                    target = target[segment]
+                if delete:
+                    target.pop(path[-1])
+                else:
+                    target[path[-1]] = value
+                with self.subTest(path=path, delete=delete), self.assertRaises(tool.Rejected):
+                    projected = tool._recovery_projection(
+                        candidate, stopped=False, model=model, image=recovery.image,
+                        config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+                        port=recovery.port, memory=recovery.memory)
+                    recovery._compare_recovery(old, projected)
+        dns_missing = copy.deepcopy(replacement)
+        del dns_missing["NetworkSettings"]["Networks"][tool.RECOVERY_NETWORK]["DNSNames"]
+        projected = tool._recovery_projection(
+            dns_missing, stopped=False, model=model, image=recovery.image,
+            config_hash=OFF_HASH, flag="false", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory)
+        with self.assertRaises(tool.Rejected):
+            recovery._compare_recovery(old, projected)
+
+    def test_model_rejects_each_required_hardening_and_network_default_drift(self):
+        fixture = self.fixture(old_ports={})
+        base = fixture.model(fixture.env_path)
+        cases = {
+            "user": ("user", "0:0"), "read_only": ("read_only", False),
+            "init": ("init", False), "cap_drop": ("cap_drop", []),
+            "security_opt": ("security_opt", []), "tmpfs": ("tmpfs", []),
+            "restart": ("restart", "always"), "mem_limit": ("mem_limit", "0"),
+            "logging": ("logging", {"driver": "json-file", "options": {}}),
+            "pull_policy": ("pull_policy", "always"),
+            "network_mode": ("network_mode", "host"),
+        }
+        for name, (key, value) in cases.items():
+            candidate = copy.deepcopy(base)
+            candidate["services"]["backend"][key] = value
+            with self.subTest(field=name), self.assertRaises(tool.Rejected):
+                tool._recovery_model(candidate)
+        networks = {
+            "extra-network": {"default": {"name": tool.RECOVERY_NETWORK},
+                              "extra": {"name": "other"}},
+            "wrong-name": {"default": {"name": "other"}},
+            "ipv6": {"default": {"name": tool.RECOVERY_NETWORK, "enable_ipv6": True}},
+            "internal": {"default": {"name": tool.RECOVERY_NETWORK, "internal": True}},
+            "ipam": {"default": {"name": tool.RECOVERY_NETWORK, "ipam": {"config": []}}},
+            "driver-options": {"default": {"name": tool.RECOVERY_NETWORK,
+                                           "driver_opts": {"com.docker.network.bridge.name": "br0"}}},
+        }
+        for name, value in networks.items():
+            candidate = copy.deepcopy(base)
+            candidate["networks"] = value
+            with self.subTest(network=name), self.assertRaises(tool.Rejected):
+                tool._recovery_model(candidate)
+
+    def test_up_timeout_stops_only_lineage_proved_replacement_and_remains_unknown(self):
+        fixture = self.fixture(old_ports={})
+        fixture.commands.fail_up_after_recreate = True
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["failure_stage"], "up_completion_unknown")
+        self.assertEqual(result["stop"], "verified_stopped")
+        self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+        self.assertEqual(len([item for item in fixture.commands.log
+                              if isinstance(item[0], list) and item[0][:4] ==
+                              ["docker", "stop", "--time", "10"]]), 1)
+
+    def test_unowned_or_missing_replacement_produces_zero_stops(self):
+        bad_lineage = self.fixture(old_ports={}, new_mutation=lambda record:
+                                   record["Config"]["Labels"].update({
+                                       "com.docker.compose.replace": "d" * 64}))
+        bad_lineage.commands.fail_up_after_recreate = True
+        result = bad_lineage.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(bad_lineage.commands.stopped_ids, [])
+
+        missing = self.fixture(old_ports={})
+        missing.commands.no_backend_after_up = True
+        missing.commands.fail_up_after_recreate = True
+        result = missing.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(missing.commands.stopped_ids, [])
+
+    def test_old_stopped_before_up_is_observed_without_stop(self):
+        fixture = self.fixture(old_ports={})
+        with patch.object(fixture.recovery, "_launch_up",
+                          side_effect=tool.Rejected("up_not_started")):
+            result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["published"], "published")
+        self.assertEqual(result["stop"], "observed_stopped")
+        self.assertEqual(fixture.commands.stopped_ids, [])
+        self.assertFalse(any(isinstance(item[0], list) and item[0][:1] == ["bash"]
+                             and item[0][2:] == WRAPPER for item in fixture.commands.log))
+
+    def test_stop_reserve_boundary_timeout_and_readback_are_never_retried(self):
+        reserve = self.fixture(old_ports={})
+        reserve.commands.fail_up_after_recreate = True
+        reserve.commands.advance_after_inspect = 8
+        result = reserve.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(reserve.commands.stopped_ids, [])
+
+        stop_timeout = self.fixture(old_ports={})
+        stop_timeout.commands.fail_up_after_recreate = True
+        stop_timeout.commands.stop_error = True
+        result = stop_timeout.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(stop_timeout.commands.stopped_ids, [])
+        self.assertEqual(len([item for item in stop_timeout.commands.log
+                              if isinstance(item[0], list) and item[0][:4] ==
+                              ["docker", "stop", "--time", "10"]]), 1)
+
+        readback_timeout = self.fixture(old_ports={})
+        readback_timeout.commands.fail_up_after_recreate = True
+        readback_timeout.commands.inspect_error_after_stop = True
+        result = readback_timeout.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(readback_timeout.commands.stopped_ids, [readback_timeout.new_id])
+        self.assertEqual(len([item for item in readback_timeout.commands.log
+                              if isinstance(item[0], list) and item[0][:4] ==
+                              ["docker", "stop", "--time", "10"]]), 1)
 
     def test_main_never_prints_exception_or_key_material(self):
         import contextlib
