@@ -738,6 +738,48 @@ class RecoveryAdmissionTests(unittest.TestCase):
         with self.assertRaises(tool.Rejected):
             tool._recovery_model(model)
 
+    def test_exact_json_equality_rejects_nested_boolean_integer_coercion(self):
+        equal = tool._recovery_exact_equal
+        self.assertTrue(equal({"known": [1, {"value": False}]},
+                              {"known": [1, {"value": False}]}))
+        for left, right in (
+            ({"known": {"flag": True}}, {"known": {"flag": 1}}),
+            ({"unknown": [{"flag": False}]}, {"unknown": [{"flag": 0}]}),
+        ):
+            with self.subTest(left=left, right=right):
+                self.assertFalse(equal(left, right))
+
+    def test_recovery_model_build_stop_grace_and_null_alias_contract(self):
+        base = {
+            "name": "meet-production",
+            "services": {"backend": {
+                "pull_policy": "never", "environment": {},
+                "user": "10001:10001", "tmpfs": ["/tmp"],
+                "read_only": True, "init": True, "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"], "restart": "unless-stopped",
+                "mem_limit": "512m", "logging": {"driver": "local", "options": {}},
+                "volumes": [{"type": "volume", "source": "uploads_data",
+                             "target": "/data/uploads"}],
+                "ports": [{"target": 8080, "published": 8080, "host_ip": "127.0.0.1"}],
+                "networks": {"default": {"aliases": None}},
+            }, "postgres": {}},
+            "networks": {"default": {"name": tool.RECOVERY_NETWORK}},
+            "volumes": {
+                "postgres_data": {"name": "meet-production_postgres_data"},
+                "uploads_data": {"name": "meet-production_uploads_data"},
+            },
+        }
+        self.assertEqual(tool._recovery_model(base)[2], [])
+        candidate = copy.deepcopy(base)
+        candidate["services"]["backend"]["build"] = {}
+        self.assertEqual(tool._recovery_model(candidate)[2], [])
+        for key, value in (("build", {"context": "."}),
+                           ("stop_grace_period", "10s")):
+            candidate = copy.deepcopy(base)
+            candidate["services"]["backend"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(tool.Rejected):
+                tool._recovery_model(candidate)
+
     def test_closed_hostconfig_projection_rejects_each_preserved_field_mutation(self):
         model = {"services": {"backend": {
             "logging": {"options": {"max-size": "10m"}},
@@ -1353,6 +1395,18 @@ class RecoveryExecutionTests(unittest.TestCase):
             port=recovery.port, memory=recovery.memory)
         recovery._compare_recovery(recovery.old_projection, projection)
         return recovery.old_projection, replacement, candidate_model, recovery
+
+    def test_prior_generation_old_replace_label_allows_admitted_replacement(self):
+        fixture = self.fixture(
+            old_ports={},
+            old_mutation=lambda record: record["Config"]["Labels"].update({
+                "com.docker.compose.replace": "d" * 64}))
+        result = fixture.recovery.execute()
+        self.assertEqual(result["outcome"], "committed")
+        self.assertEqual(result["new_backend_id"], fixture.new_id)
+        self.assertEqual(result["stop"], "not_attempted")
+        self.assertEqual(len([call for call in fixture.commands.log
+                              if isinstance(call[0], list) and call[0][:1] == ["bash"]]), 1)
 
     def test_complete_recovery_preserves_state_and_performs_one_exact_up(self):
         fixture = self.fixture(old_ports={})
@@ -2171,6 +2225,27 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
                              for call in fixture.commands.log))
         self.assertEqual(fixture.commands.stopped_ids, [])
+
+    def test_failure_entry_reaps_before_prepublication_eligibility_guard(self):
+        fixture = self.fixture(old_ports={})
+        recovery = fixture.recovery
+        deadline = fixture.commands.clock() + 30
+        recovery._failure_stop(deadline)
+        self.assertIn("reap_by", [entry[0] for entry in fixture.commands.log])
+        self.assertFalse(any(entry[0] == "failure_step"
+                             for entry in fixture.commands.log))
+
+        unquiescent = self.fixture(old_ports={})
+        recovery = unquiescent.recovery
+        recovery.published_state = "unknown"
+        recovery.consumed_state = "consumed"
+        recovery.lock_held = True
+        with patch.object(unquiescent.commands, "reap_by",
+                          side_effect=tool.Rejected("child_not_quiescent")):
+            recovery._failure_stop(unquiescent.commands.clock() + 30)
+        self.assertEqual(recovery.stop, "unknown")
+        self.assertFalse(any(entry[0] == "failure_step"
+                             for entry in unquiescent.commands.log))
 
     def test_postpublication_rerender_preservation_and_cleanup_failures_are_injected(self):
         rerender_fixture = self.fixture(old_ports={})

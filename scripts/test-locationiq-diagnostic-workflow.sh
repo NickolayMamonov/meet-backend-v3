@@ -304,6 +304,54 @@ require_text "\$STAGE/test_vps_file_trust.py" "$cleanup_run"
 require_text 'rmdir --' "$cleanup_run"
 require_text 'timeout --signal=TERM --kill-after=2s 20s ssh' "$cleanup_run"
 reject_text 'rm -rf' "$cleanup_run"
+
+# Execute the workflow's result parser against valid and malformed result records.
+awk '
+  /python3 - "\$result_file" "\$RECOVERY_RUN_ID"/ { in_parser=1; next }
+  in_parser && /^          PY_RESULT$/ { exit }
+  in_parser { sub(/^          /, ""); print }
+' "$WORKFLOW" >"$TMP/recovery-result-parser.py"
+python3 - "$TMP/recovery-result-parser.py" <<'PY_PARSER_TEST'
+import base64
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+parser = Path(sys.argv[1])
+value = {
+    "incident": "46757262962-1", "run_id": "123456", "run_attempt": 1,
+    "old_backend_id": "a" * 64, "new_backend_id": "b" * 64,
+    "outcome": "committed", "consumed": "consumed", "published": "published",
+    "stop": "not_attempted", "geocoder_off": True, "healthy": True,
+    "postgres_preserved": True, "failure_stage": "preservation",
+}
+grant = base64.b64encode(json.dumps({"backend_id": "a" * 64}).encode()).decode()
+def parsed(candidate):
+    with tempfile.NamedTemporaryFile() as result:
+        result.write(json.dumps(candidate, separators=(",", ":")).encode() + b"\n")
+        result.flush()
+        return subprocess.check_output(
+            [sys.executable, str(parser), result.name, "123456", grant], text=True).strip()
+
+assert parsed(value) == "committed\tconsumed\tpublished\tnot_attempted\tpreservation"
+mutations = (
+    {"run_attempt": True},
+    {"outcome": "committed", "new_backend_id": None},
+    {"outcome": "committed", "stop": "unknown"},
+    {"outcome": "committed", "failure_stage": "up"},
+    {"outcome": "committed", "published": "unknown"},
+    {"outcome": "rejected", "run_attempt": 1.0},
+    {"healthy": 1},
+    {"new_backend_id": "not-an-id"},
+)
+for mutation in mutations:
+    candidate = dict(value)
+    candidate.update(mutation)
+    assert parsed(candidate).startswith("unknown\t"), mutation
+print("workflow recovery result parser execution passed")
+PY_PARSER_TEST
 recovery_run=$(step_run "$recovery")
 require_text 'object_pairs_hook=pairs' "$recovery_run"
 require_text '"old_backend_id", "new_backend_id"' "$recovery_run"
