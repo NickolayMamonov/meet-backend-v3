@@ -1978,6 +1978,8 @@ class StoppedV3Recovery(Activation):
     def _failure_stop(self, deadline):
         if (not self.lock_held or self.published_state not in ("published", "unknown")
                 or self.consumed_state == "not_consumed"):
+            if self.published_state in ("published", "unknown"):
+                self.stop = "unknown"
             return
         if not isinstance(self.commands, RecoveryCommands):
             self.stop = "unknown"
@@ -1989,6 +1991,8 @@ class StoppedV3Recovery(Activation):
             return
         if deadline - self.commands.clock() < 28:
             self.stop = "unknown"
+            if self.up_may_have_started and not self.up_completed:
+                self.failure_stage = "up_completion_unknown"
             return
         try:
             ids_raw = self.commands.failure_step([
@@ -1998,6 +2002,8 @@ class StoppedV3Recovery(Activation):
             ids = ids_raw.splitlines()
             if len(ids) != 1 or not re.fullmatch(rb"[0-9a-f]{64}", ids[0]):
                 self.stop = "unknown"
+                if self.up_may_have_started and not self.up_completed:
+                    self.failure_stage = "up_completion_unknown"
                 return
             cid = ids[0].decode("ascii")
             raw = self.commands.failure_step(["docker", "inspect", cid], 3, cleanup_reserve=2)
@@ -2035,6 +2041,8 @@ class StoppedV3Recovery(Activation):
                 self.failure_stage = "up_completion_unknown"
                 self.stop = self.stop if self.stop in ("verified_stopped", "observed_stopped") else "unknown"
         except BaseException:
+            if self.up_may_have_started and not self.up_completed:
+                self.failure_stage = "up_completion_unknown"
             try:
                 self.commands.reap_by(min(deadline, self.commands.clock() + 2))
             except BaseException:

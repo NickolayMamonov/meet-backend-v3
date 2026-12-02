@@ -921,7 +921,8 @@ class RecoveryAdmissionTests(unittest.TestCase):
 class RecoveryFixture:
     def __init__(self, *, failure=None, old_ports=None, new_mutation=None,
                  custom_aliases=(), hostname=None, postgres_change_on_up=False,
-                 staged_tool_change_on_up=False):
+                 staged_tool_change_on_up=False, receipt_change_on_up=False,
+                 snapshot_change_on_up=False):
         self.temporary = tempfile.TemporaryDirectory(dir="/root")
         self.home = Path(self.temporary.name)
         self.root, self.state, self.runtime, self.stage = [
@@ -964,6 +965,8 @@ class RecoveryFixture:
         self.hostname = hostname
         self.postgres_change_on_up = postgres_change_on_up
         self.staged_tool_change_on_up = staged_tool_change_on_up
+        self.receipt_change_on_up = receipt_change_on_up
+        self.snapshot_change_on_up = snapshot_change_on_up
         self.failure = failure
         now = tool.datetime.now(tool.timezone.utc).replace(microsecond=0)
         admission = {
@@ -1171,10 +1174,18 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.stopped_ids = []
         self.fail_up_after_recreate = False
         self.no_backend_after_up = False
+        self.old_only_after_up = False
+        self.old_running_after_up = False
         self.advance_after_inspect = 0
+        self.advance_after_reap = 0
+        self.advance_after_enumeration = 0
         self.stop_error = False
         self.inspect_error_after_stop = False
-        self.clock_offset = 0.0
+        self.inspect_replacement_error = False
+        self.readback_mutation = None
+        self.failure_replacement_mutation = None
+        self.replacement_inspects = 0
+        self.clock_value = 1000.0
         self.failure_inspects = 0
         self.failures = {}
         self.extra_backend_ids = []
@@ -1184,10 +1195,12 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         self.post_render_hash_drift = False
         self.off_hash_calls = 0
         self.new_created = "2026-12-02T08:00:00.000000Z"
-        super().__init__(clock=lambda: time.monotonic() + self.clock_offset)
+        super().__init__(clock=lambda: self.clock_value)
 
     def reap_by(self, deadline):
         self.log.append(("reap_by", deadline))
+        self.clock_value += self.advance_after_reap
+        self.advance_after_reap = 0
 
     def run(self, arguments, cap=10, stdin=None, extra_env=None, before_start=None):
         self.log.append((list(arguments), cap, stdin, extra_env))
@@ -1215,6 +1228,8 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
                     raise tool.Rejected("backend_enumeration_timeout")
                 if self.no_backend_after_up and self.recreated:
                     return b""
+                if self.old_only_after_up and self.recreated:
+                    return (self.fixture.old_id + "\n").encode()
                 if self.stopped_ids:
                     return b""
                 if self.recreated:
@@ -1222,6 +1237,8 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
                 return (self.fixture.old_id + "\n").encode()
         if arguments[:2] == ["docker", "inspect"]:
             cid = arguments[2]
+            if self.inspect_replacement_error and cid == self.fixture.new_id:
+                raise tool.Rejected("replacement_inspect_timeout")
             if self.inspect_error_after_stop and self.stopped_ids and cid in self.stopped_ids:
                 raise tool.Rejected("stop_readback_timeout")
             if cid == self.fixture.postgres_id:
@@ -1229,7 +1246,7 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
             elif cid == self.fixture.old_id:
                 record = self.fixture.backend_record(
                     stopped_ports=self.fixture.old_ports)
-                if self.old_running:
+                if self.old_running or (self.old_running_after_up and self.recreated):
                     record["State"].update({
                         "Status": "running", "Running": True, "Health": {"Status": "healthy"},
                     })
@@ -1240,11 +1257,16 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
                     })
             else:
                 record = self.fixture.backend_record(new=True)
+                self.replacement_inspects += 1
+                if self.replacement_inspects > 1 and self.failure_replacement_mutation:
+                    self.failure_replacement_mutation(record)
                 if cid in self.stopped_ids:
                     record["State"].update({
                         "Status": "exited", "Running": False, "Paused": False,
                         "Restarting": False, "Dead": False,
                     })
+            if self.readback_mutation and cid in self.stopped_ids:
+                self.readback_mutation(record)
             return json.dumps([record]).encode()
         if arguments[:1] == ["bash"]:
             if arguments[2:] == WRAPPER:
@@ -1255,6 +1277,12 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
                     timespec="microseconds").replace("+00:00", "Z")
                 if self.fixture.staged_tool_change_on_up:
                     path = self.fixture.stage / "production-compose.sh"
+                    path.write_bytes(path.read_bytes() + b"\n# fixture drift\n")
+                if self.fixture.receipt_change_on_up:
+                    path = self.fixture.state / (tool.RECOVERY_RUN_KEY + "-final-deploy") / "terminal.json"
+                    path.write_bytes(path.read_bytes() + b" ")
+                if self.fixture.snapshot_change_on_up:
+                    path = self.fixture.runtime / "active-compose.yml"
                     path.write_bytes(path.read_bytes() + b"\n# fixture drift\n")
                 if self.fail_up_after_recreate:
                     raise tool.Rejected("up_completion_unknown")
@@ -1267,10 +1295,15 @@ class RecoveryFakeCommands(tool.RecoveryCommands):
         raise AssertionError(f"unmodeled recovery command: {arguments!r}")
 
     def failure_step(self, arguments, total_cap, *, cleanup_reserve=1):
-        self.log.append(("failure_step", list(arguments), total_cap, cleanup_reserve))
-        result = self.run(arguments, cap=total_cap - cleanup_reserve)
+        self.log.append(("failure_step", list(arguments), total_cap, cleanup_reserve,
+                         self.clock_value))
+        result = super().failure_step(
+            arguments, total_cap, cleanup_reserve=cleanup_reserve)
+        if arguments[:2] == ["docker", "ps"] and self.advance_after_enumeration:
+            self.clock_value += self.advance_after_enumeration
+            self.advance_after_enumeration = 0
         if arguments[:2] == ["docker", "inspect"] and self.advance_after_inspect:
-            self.clock_offset += self.advance_after_inspect
+            self.clock_value += self.advance_after_inspect
             self.advance_after_inspect = 0
         return result
 
@@ -1898,7 +1931,7 @@ class RecoveryExecutionTests(unittest.TestCase):
             recovery_fail()
         with patch.object(lost.recovery, "fail", side_effect=fail_after_lock_loss):
             result = lost.recovery.execute()
-        self.assertIn(result["stop"], ("not_attempted", "unknown"))
+        self.assertEqual(result["stop"], "unknown")
         self.assertNotEqual(result["outcome"], "committed")
         self.assertEqual(lost.commands.stopped_ids, [])
 
@@ -1917,6 +1950,197 @@ class RecoveryExecutionTests(unittest.TestCase):
         self.assertEqual(stops, [["docker", "stop", "--time", "10", fixture.old_id]])
         self.assertEqual(fixture.commands.stopped_ids, [fixture.old_id])
         self.assertEqual(recovery.stop, "verified_stopped")
+
+    def test_exact_28_and_23_second_reserve_gates_and_whole_step_caps(self):
+        at_28 = self.fixture(old_ports={})
+        at_28.commands.fail_up_after_recreate = True
+        at_28.commands.advance_after_reap = 2.0
+        result = at_28.recovery.execute()
+        self.assertEqual(result["stop"], "verified_stopped")
+        self.assertEqual(at_28.commands.stopped_ids, [at_28.new_id])
+        steps = [entry for entry in at_28.commands.log if entry[0] == "failure_step"]
+        self.assertEqual([(entry[2], entry[3]) for entry in steps],
+                         [(2, 1), (3, 2), (20, 2), (2, 1)])
+        self.assertEqual(sum(entry[0] == "reap_by" for entry in at_28.commands.log), 1)
+
+        below_28 = self.fixture(old_ports={})
+        below_28.commands.fail_up_after_recreate = True
+        below_28.commands.advance_after_reap = 2.001
+        result = below_28.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertFalse(any(entry[0] == "failure_step" for entry in below_28.commands.log))
+        self.assertEqual(below_28.commands.stopped_ids, [])
+
+        at_23 = self.fixture(old_ports={})
+        at_23.commands.fail_up_after_recreate = True
+        at_23.commands.old_only_after_up = True
+        at_23.commands.old_running_after_up = True
+        at_23.commands.advance_after_inspect = 7.0
+        result = at_23.recovery.execute()
+        self.assertEqual(
+            result["stop"], "verified_stopped",
+            [entry for entry in at_23.commands.log
+             if entry[0] in ("reap_by", "failure_step")])
+        self.assertEqual(at_23.commands.stopped_ids, [at_23.old_id])
+
+        below_23 = self.fixture(old_ports={})
+        below_23.commands.fail_up_after_recreate = True
+        below_23.commands.advance_after_inspect = 7.001
+        result = below_23.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(below_23.commands.stopped_ids, [])
+        self.assertFalse(any(entry[0] == "failure_step" and
+                             entry[1][:4] == ["docker", "stop", "--time", "10"]
+                             for entry in below_23.commands.log))
+
+    def test_failure_step_cap_includes_child_group_termination_and_reap(self):
+        now = [50.0]
+        commands = tool.RecoveryCommands(clock=lambda: now[0])
+        commands.end = 100.0
+        commands.phase_end = 100.0
+        child = Mock(pid=1234)
+        child.stdout = io.BytesIO(b"")
+        child.stdin = io.BytesIO()
+        calls = []
+
+        def killpg(pid, sig):
+            calls.append((pid, sig))
+            if sig == 0:
+                raise ProcessLookupError()
+
+        def interrupted_step(arguments, *, cap, **kwargs):
+            self.assertEqual(arguments, ["docker", "inspect", "a" * 64])
+            self.assertEqual(cap, 18)
+            commands.child = child
+            now[0] = 51.0
+            raise tool.Rejected("step_timeout")
+
+        with patch.object(commands, "run", side_effect=interrupted_step), \
+                patch.object(tool.os, "killpg", side_effect=killpg):
+            with self.assertRaises(tool.Rejected):
+                commands.failure_step(
+                    ["docker", "inspect", "a" * 64], 20, cleanup_reserve=2)
+        self.assertEqual(calls, [(1234, signal.SIGKILL), (1234, 0)])
+        child.wait.assert_called_once_with(timeout=19.0)
+        self.assertTrue(child.stdout.closed)
+        self.assertTrue(child.stdin.closed)
+        self.assertIsNone(commands.child)
+
+    def test_ambiguous_up_old_only_and_empty_are_unknown_without_rescan(self):
+        old_only = self.fixture(old_ports={})
+        old_only.commands.fail_up_after_recreate = True
+        old_only.commands.old_only_after_up = True
+        old_only.commands.old_running_after_up = True
+        result = old_only.recovery.execute()
+        self.assertEqual(result["failure_stage"], "up_completion_unknown")
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["stop"], "verified_stopped")
+        self.assertEqual(old_only.commands.stopped_ids, [old_only.old_id])
+        self.assertEqual(sum(call[0] == "failure_step" and call[1][:2] == ["docker", "ps"]
+                             for call in old_only.commands.log), 1)
+
+        empty = self.fixture(old_ports={})
+        empty.commands.fail_up_after_recreate = True
+        empty.commands.no_backend_after_up = True
+        result = empty.recovery.execute()
+        self.assertEqual(result["failure_stage"], "up_completion_unknown")
+        self.assertEqual(result["outcome"], "manual_intervention_required")
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(empty.commands.stopped_ids, [])
+        self.assertEqual(sum(call[0] == "failure_step" and call[1][:2] == ["docker", "ps"]
+                             for call in empty.commands.log), 1)
+
+    def test_ambiguous_up_ownership_matrix_never_stops_unproved_candidate(self):
+        cases = {
+            "foreign_replace": lambda record:
+                record["Config"]["Labels"].update({"com.docker.compose.replace": "d" * 64}),
+            "missing_replace": lambda record:
+                record["Config"]["Labels"].pop("com.docker.compose.replace"),
+            "wrong_created": lambda record: record.update({"Created": "2026-12-01T00:00:00Z"}),
+            "wrong_ancestry": lambda record:
+                record["Config"]["Labels"].update({"com.docker.compose.project.working_dir": "/foreign"}),
+        }
+        for name, mutation in cases.items():
+            fixture = self.fixture(old_ports={}, new_mutation=mutation)
+            fixture.commands.fail_up_after_recreate = True
+            result = fixture.recovery.execute()
+            with self.subTest(case=name):
+                self.assertEqual(result["stop"], "unknown")
+                self.assertEqual(fixture.commands.stopped_ids, [])
+
+        two = self.fixture(old_ports={})
+        two.commands.fail_up_after_recreate = True
+        two.commands.extra_backend_ids = ["e" * 64]
+        result = two.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(two.commands.stopped_ids, [])
+
+        inspect = self.fixture(old_ports={})
+        inspect.commands.fail_up_after_recreate = True
+        inspect.commands.inspect_replacement_error = True
+        result = inspect.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(inspect.commands.stopped_ids, [])
+
+    def test_recorded_owned_replacement_is_stopped_despite_acceptance_and_file_drift(self):
+        cases = {
+            "unhealthy": lambda record: record["State"]["Health"].update({"Status": "unhealthy"}),
+            "wrong_off": lambda record: record["Config"]["Env"].append("GEOCODER_ENABLED=true"),
+            "wrong_hash": lambda record: record["Config"]["Labels"].update({
+                "com.docker.compose.config-hash": "0" * 64}),
+        }
+        for name, mutation in cases.items():
+            fixture = self.fixture(old_ports={}, new_mutation=mutation)
+            result = fixture.recovery.execute()
+            with self.subTest(case=name):
+                self.assertEqual(result["stop"], "verified_stopped")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+
+        for name, options in (
+                ("receipt", {"receipt_change_on_up": True}),
+                ("snapshot", {"snapshot_change_on_up": True}),
+                ("staged_wrapper", {"staged_tool_change_on_up": True})):
+            fixture = self.fixture(old_ports={}, **options)
+            result = fixture.recovery.execute()
+            with self.subTest(file_drift=name):
+                self.assertEqual(result["stop"], "verified_stopped")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+                stop_position = next(index for index, call in enumerate(fixture.commands.log)
+                                     if call[0] == "failure_step"
+                                     and call[1][:4] == ["docker", "stop", "--time", "10"])
+                post_drift_renders = [call for call in fixture.commands.log[stop_position:]
+                                      if isinstance(call[0], list)
+                                      and call[0][:2] == ["docker", "compose"]]
+                self.assertEqual(post_drift_renders, [])
+
+    def test_recorded_identity_change_and_readback_mutation_never_retry_stop(self):
+        changed = self.fixture(old_ports={})
+        changed.commands.fail_up_after_recreate = True
+        changed.commands.failure_replacement_mutation = lambda record: record.update({
+            "Created": "2026-12-01T00:00:00Z"})
+        # Successful validation records ownership; force a later failure by changing
+        # the witnessed candidate file after up, then alter identity on fresh inspect.
+        changed.commands.fail_up_after_recreate = False
+        changed.staged_tool_change_on_up = True
+        changed.commands.failure_replacement_mutation = lambda record: record.update({
+            "Created": "2026-12-01T00:00:00Z"})
+        result = changed.recovery.execute()
+        self.assertEqual(result["stop"], "unknown")
+        self.assertEqual(changed.commands.stopped_ids, [])
+
+        for name, mutation in (
+                ("wrong_id", lambda record: record.update({"Id": "f" * 64})),
+                ("dead", lambda record: record["State"].update({"Dead": True}))):
+            fixture = self.fixture(old_ports={})
+            fixture.commands.fail_up_after_recreate = True
+            fixture.commands.readback_mutation = mutation
+            result = fixture.recovery.execute()
+            with self.subTest(readback=name):
+                self.assertEqual(result["stop"], "unknown")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+                self.assertEqual(sum(call[0] == "failure_step" and
+                                     call[1][:4] == ["docker", "stop", "--time", "10"]
+                                     for call in fixture.commands.log), 1)
 
     def test_main_never_prints_exception_or_key_material(self):
         import contextlib
