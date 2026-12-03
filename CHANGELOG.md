@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.7.2](https://github.com/NickolayMamonov/meet-backend-v3/compare/v1.7.1...v1.7.2) (2026-12-03)
+
+
+### Fixes
+
+* add bounded stopped v3 LocationIQ OFF recovery ([#175](https://github.com/NickolayMamonov/meet-backend-v3/issues/175)) ([5fdf98d](https://github.com/NickolayMamonov/meet-backend-v3/commit/5fdf98d0984a75e373d3508d6d8904d4d419ed97))
+* hash resolved LocationIQ compose model ([#174](https://github.com/NickolayMamonov/meet-backend-v3/issues/174)) ([97f1c14](https://github.com/NickolayMamonov/meet-backend-v3/commit/97f1c14054c7ec37863f1f06e906b194dfc58336))
+* require expected tooling sha for LocationIQ enable ([#173](https://github.com/NickolayMamonov/meet-backend-v3/issues/173)) ([bfd3e08](https://github.com/NickolayMamonov/meet-backend-v3/commit/bfd3e083f3ddc1e06677841adc8cab32f8de59cd))
+* validate public Docker recovery state ([#176](https://github.com/NickolayMamonov/meet-backend-v3/issues/176)) ([8184b18](https://github.com/NickolayMamonov/meet-backend-v3/commit/8184b186a55975613ae2eeebb24c5968c0dec688))
+
 ## [1.7.1](https://github.com/NickolayMamonov/meet-backend-v3/compare/v1.7.0...v1.7.1) (2026-11-28)
 
 
