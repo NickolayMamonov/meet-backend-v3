@@ -1176,7 +1176,8 @@ class RecoveryFixture:
             "State": {
                 "Status": "running" if new else "exited",
                 "Running": new, "Paused": False, "Restarting": False, "Dead": False,
-                "OOMKilled": False, "Error": "", "RemovalInProgress": False,
+                "OOMKilled": False, "Error": "", "Pid": 1234 if new else 0,
+                "ExitCode": 0 if new else 137,
                 "Health": {"Status": "healthy"} if new else {"Status": "unhealthy"},
                 "StartedAt": "2026-12-02T08:00:00Z" if new else "2026-12-01T22:30:00Z",
                 "FinishedAt": "" if new else "2026-12-01T22:40:00Z",
@@ -1726,6 +1727,142 @@ class RecoveryExecutionTests(unittest.TestCase):
                 self.assertFalse(fixture.commands.stopped_ids)
                 self.assertFalse(any(isinstance(call[0], list) and call[0][:1] == ["bash"]
                                      for call in fixture.commands.log))
+
+    def test_public_state_required_types_and_stopped_status_matrix(self):
+        state_fields = ("Status", "Running", "Paused", "Restarting", "Dead", "OOMKilled", "Error")
+        for field in state_fields:
+            fixture = self.fixture(old_ports={}, old_mutation=lambda record, key=field:
+                                   record["State"].pop(key))
+            result = fixture.recovery.execute()
+            with self.subTest(missing=field):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["published"], "not_published")
+                self.assertFalse(fixture.commands.stopped_ids)
+        for field, invalid_values in {
+                "Status": (None, True, 1, []),
+                "Running": (None, "false", 0, 1, []),
+                "Paused": (None, "false", 0, 1, []),
+                "Restarting": (None, "false", 0, 1, []),
+                "Dead": (None, "false", 0, 1, []),
+                "OOMKilled": (None, "false", 0, 1, []),
+                "Error": (None, False, 1, [])}.items():
+            for value in invalid_values:
+                fixture = self.fixture(old_ports={}, old_mutation=lambda record, key=field, v=value:
+                                       record["State"].update({key: v}))
+                result = fixture.recovery.execute()
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(result["outcome"], "rejected")
+                    self.assertEqual(result["published"], "not_published")
+        for status in ("removing", "created", "dead", "running", "paused", "restarting", "mystery"):
+            fixture = self.fixture(old_ports={}, old_mutation=lambda record, value=status:
+                                   record["State"].update({"Status": value}))
+            result = fixture.recovery.execute()
+            with self.subTest(status=status):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertFalse(fixture.commands.stopped_ids)
+        for field in ("Running", "Paused", "Restarting", "Dead", "OOMKilled"):
+            fixture = self.fixture(old_ports={}, old_mutation=lambda record, key=field:
+                                   record["State"].update({key: True}))
+            self.assertEqual(fixture.recovery.execute()["outcome"], "rejected", field)
+        fixture = self.fixture(old_ports={})
+        old, replacement, model, recovery = self.projections(fixture)
+        self.assertEqual(old["id"], fixture.old_id)
+        self.assertEqual(replacement["State"]["ExitCode"], 0)
+        public_stopped = fixture.backend_record(stopped_ports={})
+        public_stopped["State"]["ExitCode"] = 23
+        self.assertEqual(tool._recovery_projection(
+            public_stopped, stopped=True, model=recovery.model, image=recovery.image,
+            config_hash=ON_HASH, flag="true", aliases=recovery.aliases,
+            port=recovery.port, memory=recovery.memory)["id"], fixture.old_id)
+
+    def test_recovery_state_rejects_unexpected_internal_extension_everywhere(self):
+        for value in (False, True, None, "false", 0):
+            fixture = self.fixture(old_ports={}, old_mutation=lambda record, v=value:
+                                   record["State"].update({"RemovalInProgress": v}))
+            result = fixture.recovery.execute()
+            with self.subTest(admission_value=value):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["published"], "not_published")
+            fixture = self.fixture(old_ports={}, new_mutation=lambda record, v=value:
+                                   record["State"].update({"RemovalInProgress": v}))
+            result = fixture.recovery.execute()
+            with self.subTest(acceptance_value=value):
+                self.assertEqual(result["stop"], "unknown")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+        for value in (False, True, None, "false", 0):
+            fixture = self.fixture(old_ports={})
+            fixture.commands.fail_up_after_recreate = True
+            fixture.commands.readback_mutation = lambda record, v=value: record["State"].update(
+                {"RemovalInProgress": v})
+            result = fixture.recovery.execute()
+            with self.subTest(readback_value=value):
+                self.assertEqual(result["stop"], "unknown")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+                stop_calls = [entry for entry in fixture.commands.log
+                              if entry[0] == "failure_step"
+                              and entry[1][:4] == ["docker", "stop", "--time", "10"]]
+                self.assertEqual(len(stop_calls), 1)
+
+    def test_recovery_state_rejects_missing_or_non_object_state(self):
+        for state_value, delete in ((None, False), ([], False), ("missing", True)):
+            fixture = self.fixture(old_ports={}, old_mutation=lambda record, value=state_value,
+                                   remove=delete: record.pop("State") if remove else
+                                   record.update({"State": value}))
+            result = fixture.recovery.execute()
+            with self.subTest(state=state_value, delete=delete):
+                self.assertEqual(result["outcome"], "rejected")
+                self.assertEqual(result["published"], "not_published")
+                self.assertFalse(fixture.commands.stopped_ids)
+
+    def test_running_public_state_requires_healthy_health_object(self):
+        for mutation in (
+                lambda state: state.pop("Health"),
+                lambda state: state.update({"Health": None}),
+                lambda state: state.update({"Health": []}),
+                lambda state: state.update({"Health": {"Status": None}}),
+                lambda state: state.update({"Health": {"Status": "unhealthy"}})):
+            fixture = self.fixture(old_ports={}, new_mutation=lambda record, change=mutation:
+                                   change(record["State"]))
+            result = fixture.recovery.execute()
+            self.assertEqual(result["outcome"], "manual_intervention_required")
+            self.assertEqual(result["stop"], "verified_stopped")
+            self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+
+    def test_stopped_readback_requires_full_public_state_and_one_inspect(self):
+        invalid_states = [
+            (f"missing_{field}", lambda record, field=field: record["State"].pop(field))
+            for field in ("Status", "Running", "Paused", "Restarting", "Dead", "OOMKilled", "Error")
+        ] + [
+            (f"{field}_{value!r}", lambda record, field=field, value=value:
+             record["State"].update({field: value}))
+            for field, value in (
+                ("Status", "removing"), ("Status", "dead"), ("Status", "running"),
+                ("Running", True), ("Running", 0), ("Paused", True),
+                ("Restarting", True), ("Dead", True), ("OOMKilled", True),
+                ("Error", "daemon error"), ("Error", None))
+        ] + [
+            ("missing_state", lambda record: record.pop("State")),
+            ("null_state", lambda record: record.update({"State": None})),
+            ("list_state", lambda record: record.update({"State": []})),
+        ]
+        for name, mutate in invalid_states:
+            fixture = self.fixture(old_ports={})
+            fixture.commands.fail_up_after_recreate = True
+            fixture.commands.readback_mutation = mutate
+            result = fixture.recovery.execute()
+            with self.subTest(readback_case=name):
+                self.assertEqual(result["stop"], "unknown")
+                self.assertEqual(fixture.commands.stopped_ids, [fixture.new_id])
+                stop_calls = [entry for entry in fixture.commands.log
+                              if entry[0] == "failure_step"
+                              and entry[1][:4] == ["docker", "stop", "--time", "10"]]
+                inspect_calls = [entry for entry in fixture.commands.log
+                                 if entry[0] == "failure_step"
+                                 and entry[1][:2] == ["docker", "inspect"]]
+                self.assertEqual(len(stop_calls), 1)
+                self.assertEqual(inspect_calls[-1][1], ["docker", "inspect", fixture.new_id])
+                self.assertEqual(sum(call[1] == ["docker", "inspect", fixture.new_id]
+                                     for call in inspect_calls), 2)
 
     @staticmethod
     def _mutate_only_recheck(change):

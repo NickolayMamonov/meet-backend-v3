@@ -1393,29 +1393,38 @@ def _recovery_config(record, model, image, config_hash, flag, aliases, port):
     return actual_env, labels, replace, workdir, files
 
 
-def _recovery_projection(record, *, stopped, model, image, config_hash, flag, aliases, port, memory):
-    config_env, labels, replace, workdir, files = _recovery_config(
-        record, model, image, config_hash, flag, aliases, port)
-    state = _recovery_object(_recovery_required(record, "State", "invalid_state"), "invalid_state")
-    for key in ("Status", "Running", "Paused", "Restarting", "Dead", "OOMKilled", "Error",
-                "RemovalInProgress"):
-        if key not in state:
-            raise Rejected("missing_state_field")
-    if (type(state["Running"]) is not bool or type(state["Paused"]) is not bool
-            or type(state["Restarting"]) is not bool or type(state["Dead"]) is not bool
-            or type(state["OOMKilled"]) is not bool or type(state["RemovalInProgress"]) is not bool
+def _recovery_state(record, *, stopped, code):
+    state = _recovery_object(_recovery_required(record, "State", code), code)
+    if "RemovalInProgress" in state:
+        raise Rejected(code)
+    fields = ("Status", "Running", "Paused", "Restarting", "Dead", "OOMKilled", "Error")
+    if any(field not in state for field in fields):
+        raise Rejected(code)
+    if (not isinstance(state["Status"], str)
+            or any(type(state[field]) is not bool
+                   for field in ("Running", "Paused", "Restarting", "Dead", "OOMKilled"))
             or not isinstance(state["Error"], str)):
-        raise Rejected("invalid_state_field")
+        raise Rejected(code)
     if stopped:
         if (state["Status"] != "exited" or state["Running"] or state["Paused"]
                 or state["Restarting"] or state["Dead"] or state["OOMKilled"]
-                or state["RemovalInProgress"] or state["Error"]):
-            raise Rejected("backend_not_stopped")
-    else:
-        if (state["Status"] != "running" or not state["Running"] or state["Paused"]
-                or state["Restarting"] or state["Dead"] or state["OOMKilled"]
-                or state["RemovalInProgress"] or state["Error"]
-                or state.get("Health", {}).get("Status") != "healthy"):
+                or state["Error"] != ""):
+            raise Rejected("backend_not_stopped" if code == "invalid_state" else code)
+    elif (state["Status"] != "running" or not state["Running"] or state["Paused"]
+          or state["Restarting"] or state["Dead"] or state["OOMKilled"]
+          or state["Error"] != ""):
+        raise Rejected("backend_not_healthy" if code == "invalid_state" else code)
+    return state
+
+
+def _recovery_projection(record, *, stopped, model, image, config_hash, flag, aliases, port, memory):
+    config_env, labels, replace, workdir, files = _recovery_config(
+        record, model, image, config_hash, flag, aliases, port)
+    state = _recovery_state(record, stopped=stopped, code="invalid_state")
+    if not stopped:
+        health = _recovery_object(_recovery_required(state, "Health", "backend_not_healthy"),
+                                  "backend_not_healthy")
+        if _recovery_required(health, "Status", "backend_not_healthy") != "healthy":
             raise Rejected("backend_not_healthy")
     host = _recovery_hostconfig(record, model, port, memory)
     mounts = _recovery_mounts(record, model)
@@ -2044,11 +2053,8 @@ class StoppedV3Recovery(Activation):
                 self.stop = "unknown"
             readback = one_record(self.commands.failure_step(["docker", "inspect", target],
                                                                2, cleanup_reserve=1))
-            state = _recovery_object(_recovery_required(readback, "State", "stop_readback_unknown"),
-                                     "stop_readback_unknown")
-            if (readback.get("Id") != target or state.get("Status") != "exited"
-                    or state.get("Running") is not False or state.get("Paused") is not False
-                    or state.get("Restarting") is not False or state.get("Dead") is not False):
+            _recovery_state(readback, stopped=True, code="stop_readback_unknown")
+            if readback.get("Id") != target:
                 self.stop = "unknown"
             elif running:
                 self.stop = "verified_stopped"
