@@ -26,6 +26,11 @@ on:
         required: true
         default: false
         type: boolean
+      stopped_predecessor:
+        description: Deploy normally from a sole stopped backend (manual-stop, no drill)
+        required: true
+        default: false
+        type: boolean
       reconcile_failed_40368479855_forward:
         description: Reconcile the exact failed v1.6.0 deployment forward
         required: true
@@ -50,6 +55,7 @@ jobs:
       TAG: ${{ inputs.release_tag }}
       RUN_ROLLBACK_DRILL: ${{ inputs.run_rollback_drill }}
       FAILURE_POLICY: ${{ inputs.failure_policy }}
+      STOPPED_PREDECESSOR: ${{ inputs.stopped_predecessor }}
       APPLY_PENDING_LOCATIONIQ_OFF: ${{ inputs.apply_pending_locationiq_off }}
       RECONCILE_FAILED_40368479855_FORWARD: ${{ inputs.reconcile_failed_40368479855_forward }}
       HOST: ${{ vars.TEST_VPS_HOST }}
@@ -72,6 +78,15 @@ jobs:
           case "$APPLY_PENDING_LOCATIONIQ_OFF" in true|false) ;; *) exit 1 ;; esac
           RECONCILE_FAILED_40368479855_FORWARD=${RECONCILE_FAILED_40368479855_FORWARD-false}
           case "$RECONCILE_FAILED_40368479855_FORWARD" in true|false) ;; *) exit 1 ;; esac
+          STOPPED_PREDECESSOR=${STOPPED_PREDECESSOR-false}
+          case "$STOPPED_PREDECESSOR" in true|false) ;; *) exit 1 ;; esac
+          if [ "$STOPPED_PREDECESSOR" = true ] &&
+            { [ "$FAILURE_POLICY" != manual-stop ] || [ "$RUN_ROLLBACK_DRILL" != false ] ||
+              [ "$APPLY_PENDING_LOCATIONIQ_OFF" != false ] ||
+              [ "$RECONCILE_FAILED_40368479855_FORWARD" != false ]; }; then
+            echo "stopped predecessor requires ordinary deploy, manual-stop, and no rollback drill" >&2
+            exit 1
+          fi
           if [ "$RECONCILE_FAILED_40368479855_FORWARD" = true ] &&
             { [ "$TAG" != v1.6.0 ] || [ "$FAILURE_POLICY" != manual-stop ] ||
               [ "$RUN_ROLLBACK_DRILL" != false ] ||
@@ -304,6 +319,7 @@ jobs:
             scripts/production-compose.sh
             scripts/production-config-digest.sh
             scripts/test-vps-runtime-invariants.sh
+            scripts/test-vps-stopped-predecessor.py
             scripts/test-vps-public-probe.sh
             scripts/update-production-release.sh
             scripts/deploy-test-vps-release.sh
@@ -494,6 +510,10 @@ jobs:
           set -euo pipefail
           pending_args=()
           reconcile_args=()
+          stopped_args=()
+          if [ "${STOPPED_PREDECESSOR:-false}" = true ]; then
+            stopped_args+=(--stopped-predecessor)
+          fi
           if [ "$APPLY_PENDING_LOCATIONIQ_OFF" = true ]; then
             pending_args+=(--pending-locationiq-off)
           fi
@@ -512,6 +532,7 @@ jobs:
             --public-url "$PUBLIC_URL" \
             "${pending_args[@]}" \
             "${reconcile_args[@]}" \
+            "${stopped_args[@]}" \
             --mode deploy |
             tee "$RUNNER_TEMP/deploy-output.txt"; then
             echo "RECOVERY_REQUIRED" >&2
