@@ -14,7 +14,7 @@ is_supported_test_vps_version() {
 }
 
 usage() {
-  echo "usage: $0 --root PATH --base-compose PATH --image IMAGE@sha256:DIGEST --revision SHA --version VERSION --run-key KEY --mode deploy|rollback-drill [--failure-policy automatic-rollback|manual-stop] [--pending-locationiq-off] [--reconcile-failed-40368479855-forward] [--closed-beta-safety --state-mode empty-closed|closed-beta-demo] [--public-url https://HOST]" >&2
+  echo "usage: $0 --root PATH --base-compose PATH --image IMAGE@sha256:DIGEST --revision SHA --version VERSION --run-key KEY --mode deploy|rollback-drill [--failure-policy automatic-rollback|manual-stop] [--stopped-predecessor] [--pending-locationiq-off] [--reconcile-failed-40368479855-forward] [--closed-beta-safety --state-mode empty-closed|closed-beta-demo] [--public-url https://HOST]" >&2
   exit 2
 }
 
@@ -867,6 +867,11 @@ PY
 
 verify_predecessor_for_cleanup() {
   local current_container current_inspect
+  if [ "${stopped_predecessor:-false}" = true ]; then
+    verify_stopped_predecessor_stable || return 1
+    cleanup_inspect=$previous_inspect
+    return 0
+  fi
   if [ "${pending_locationiq_off:-false}" = true ]; then
     [ "$(configuration_file_identity "$root/.env.production")" = "$pending_identity" ] || {
       echo "test VPS deployment failed: RECOVERY_REQUIRED" >&2
@@ -928,6 +933,96 @@ verify_predecessor_for_cleanup() {
   fi
 }
 
+# This phase never enters runtime_container_material, exec, or an HTTP probe.
+# All backend objects (including stopped orphans) participate in uniqueness.
+stopped_predecessor_witness() {
+  local backend postgres backend_inspect postgres_inspect old_image rendered
+  local volumes config_hash environment_json
+  backend=$(timeout 30s docker ps -a -q --no-trunc \
+    --filter label=com.docker.compose.project=meet-production \
+    --filter label=com.docker.compose.service=backend) || return 1
+  [[ "$backend" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [ "$(compose ps -a -q backend)" = "$backend" ] || return 1
+  postgres=$(compose ps -a -q postgres) || return 1
+  [[ "$postgres" =~ ^[0-9a-f]{64}$ ]] || return 1
+  backend_inspect=$(docker_container_inspect "$backend") || return 1
+  postgres_inspect=$(docker_container_inspect "$postgres") || return 1
+  old_image=$(docker_image_inspect "$previous_image") || return 1
+  rendered=$(compose config --format json) || return 1
+  config_hash=$(compose config --hash backend) || return 1
+  [[ "$config_hash" =~ ^backend[[:space:]]([0-9a-f]{64})$ ]] || return 1
+  config_hash=${BASH_REMATCH[1]}
+  volumes=$(timeout 30s docker volume inspect \
+    meet-production_postgres_data meet-production_uploads_data) || return 1
+  environment_json=$(timeout 30s python3 - "$root/.env.production" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "rb") as stream:
+    data = stream.read(1024 * 1024 + 1)
+if len(data) > 1024 * 1024:
+    raise SystemExit(1)
+print(json.dumps([line.rstrip("\r") for line in data.decode().splitlines()
+                  if line.strip() and not line.startswith("#")]))
+PY
+  ) || return 1
+  # Inspected and rendered environments contain secrets: use stdin, never argv.
+  printf '%s\n' "$backend_inspect" "$postgres_inspect" "$old_image" \
+    "$rendered" "$volumes" "$environment_json" "\"$config_hash\"" |
+    jq -sce 'select(length == 7) |
+      {backend:.[0],postgres:.[1],image:.[2],rendered:.[3],
+       volumes:.[4],environment:.[5],configHash:.[6]}' |
+    timeout 30s python3 -B "$script_dir/test-vps-stopped-predecessor.py" || return 1
+  [ "$(compose ps -a -q backend)" = "$backend" ] || return 1
+}
+
+verify_stopped_predecessor_stable() {
+  local witness
+  witness=$(stopped_predecessor_witness) || return 1
+  [ "$witness" = "$previous_stopped_witness" ] || return 1
+  [ "$(stopped_configuration_identity)" = "$previous_stopped_configuration" ] || return 1
+  [ "$(docker_container_inspect "$previous_container")" = "$previous_inspect" ]
+}
+
+stopped_configuration_identity() {
+  local file
+  for file in "$root/.env.production" "$base_compose" \
+    "$root/docker-compose.production.yml" "$active_compose" "$active_runtime"; do
+    if [ -e "$file" ] || [ -L "$file" ]; then
+      configuration_file_identity "$file" || return 1
+    else
+      echo absent
+    fi
+  done
+}
+
+stopped_postgres_identity() {
+  local postgres
+  postgres=$(compose ps -a -q postgres) || return 1
+  [[ "$postgres" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker_container_inspect "$postgres" | jq -ce '
+    select(length == 1) | .[0] |
+    select(.State.Running == true and .State.Health.Status == "healthy") |
+    {Id,Created,Image,Config,HostConfig,Mounts,NetworkSettings,
+     StartedAt:.State.StartedAt}'
+}
+
+verify_stopped_storage_stable() {
+  [ "$stopped_predecessor" = true ] || return 0
+  [ "$(stopped_postgres_identity)" = "$stopped_postgres_witness" ] &&
+    [ "$(timeout 30s docker volume inspect \
+      meet-production_postgres_data meet-production_uploads_data)" = "$stopped_volumes_witness" ]
+}
+
+publish_release_state() {
+  printf '%s' "$target_image_request_json" |
+    timeout 30s python3 "$provider_helper" state-publish \
+    --state-root "$state_root" \
+    --run-key "$run_key" \
+    --state-kind "$state_suffix" >/dev/null ||
+    fail "RECOVERY_REQUIRED"
+}
+
 provider_release_main() {
 root=
 base_compose=
@@ -939,6 +1034,7 @@ mode=
 failure_policy=automatic-rollback
 failure_policy_set=false
 pending_locationiq_off=false
+stopped_predecessor=false
 reconcile_failed_40368479855_forward=false
 pending_policy=()
 closed_beta_safety=false
@@ -953,6 +1049,11 @@ while [ "$#" -gt 0 ]; do
     --version) [ "$#" -ge 2 ] && [ -z "$version" ] || usage; version=$2; shift 2 ;;
     --run-key) [ "$#" -ge 2 ] && [ -z "$run_key" ] || usage; run_key=$2; shift 2 ;;
     --mode) [ "$#" -ge 2 ] && [ -z "$mode" ] || usage; mode=$2; shift 2 ;;
+    --stopped-predecessor)
+      [ "$stopped_predecessor" = false ] || usage
+      stopped_predecessor=true
+      shift
+      ;;
     --pending-locationiq-off)
       [ "$pending_locationiq_off" = false ] || usage
       pending_locationiq_off=true
@@ -1001,6 +1102,12 @@ is_supported_test_vps_version "$version" ||
 [[ "$run_key" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage
 case "$mode" in deploy|rollback-drill) ;; *) usage ;; esac
 case "$failure_policy" in automatic-rollback|manual-stop) ;; *) usage ;; esac
+if [ "$stopped_predecessor" = true ]; then
+  [ "$mode" = deploy ] && [ "$failure_policy" = manual-stop ] &&
+    [ "$pending_locationiq_off" = false ] &&
+    [ "$reconcile_failed_40368479855_forward" = false ] &&
+    [ "$closed_beta_safety" = false ] || usage
+fi
 if [ "$failure_policy" = manual-stop ] && [ "$mode" = rollback-drill ]; then
   fail "manual-stop failure policy does not permit rollback-drill"
 fi
@@ -1164,12 +1271,9 @@ if [ "$reconcile_failed_40368479855_forward" != true ]; then
     --state-root "$state_root" >/dev/null ||
     fail "RECOVERY_REQUIRED"
 
-  printf '%s' "$target_image_request_json" |
-    timeout 30s python3 "$provider_helper" state-publish \
-    --state-root "$state_root" \
-    --run-key "$run_key" \
-    --state-kind "$state_suffix" >/dev/null ||
-    fail "RECOVERY_REQUIRED"
+  if [ "$stopped_predecessor" = false ]; then
+    publish_release_state
+  fi
 fi
 
 compose() {
@@ -1205,11 +1309,28 @@ previous_revision=$(runtime_release_field_bounded BACKEND_REVISION) ||
   fail "running version is malformed"
 is_supported_test_vps_version "$previous_version" ||
   fail "predecessor version must be at least v1.2.0"
-previous_id=$(runtime_image_id_bounded) ||
-  fail "PROVIDER_STATE_INVALID"
+if [ "$stopped_predecessor" = true ]; then
+  previous_stopped_configuration=$(stopped_configuration_identity) ||
+    fail "PROVIDER_STATE_INVALID"
+  previous_stopped_witness=$(stopped_predecessor_witness) ||
+    fail "PROVIDER_STATE_INVALID"
+  stopped_postgres_witness=$(stopped_postgres_identity) ||
+    fail "PROVIDER_STATE_INVALID"
+  stopped_volumes_witness=$(timeout 30s docker volume inspect \
+    meet-production_postgres_data meet-production_uploads_data) ||
+    fail "PROVIDER_STATE_INVALID"
+  previous_container=$(compose ps -a -q backend)
+  previous_inspect=$(docker_container_inspect "$previous_container") ||
+    fail "PROVIDER_STATE_INVALID"
+  previous_id=$(jq -er '.[0].Image' <<<"$previous_inspect") ||
+    fail "PROVIDER_STATE_INVALID"
+else
+  previous_id=$(runtime_image_id_bounded) ||
+    fail "PROVIDER_STATE_INVALID"
+  previous_container=$(compose ps -q backend)
+fi
 [ "$(docker_image_inspect "$previous_image" --format '{{.Id}}')" = "$previous_id" ] ||
   fail "PROVIDER_STATE_INVALID"
-previous_container=$(compose ps -q backend)
 [ -n "$previous_container" ] || fail "predecessor backend is unavailable"
 previous_runtime_hash=$(docker_container_inspect "$previous_container" \
   --format '{{index .Config.Labels "com.docker.compose.config-hash"}}') ||
@@ -1242,11 +1363,15 @@ if [ "$pending_locationiq_off" = true ]; then
   pending_policy=(--pending-locationiq-off "$image" "$revision" "$version" "$target_id"
     "$previous_container" "$previous_started")
 fi
-runtime_invariants_bounded "$previous_id" "$previous_revision" \
-  "$previous_version" "$previous_runtime_hash" "${pending_policy[@]}" >/dev/null 2>&1 ||
-  fail "PROVIDER_STATE_INVALID"
-runtime_environment_bounded "${pending_policy[@]}" >/dev/null 2>&1 ||
-  fail "running container does not match the current production environment"
+if [ "$stopped_predecessor" = true ]; then
+  verify_stopped_predecessor_stable || fail "PROVIDER_STATE_INVALID"
+else
+  runtime_invariants_bounded "$previous_id" "$previous_revision" \
+    "$previous_version" "$previous_runtime_hash" "${pending_policy[@]}" >/dev/null 2>&1 ||
+    fail "PROVIDER_STATE_INVALID"
+  runtime_environment_bounded "${pending_policy[@]}" >/dev/null 2>&1 ||
+    fail "running container does not match the current production environment"
+fi
 previous_inspect=$(docker_container_inspect "$previous_container" 2>/dev/null) ||
   fail "PROVIDER_STATE_INVALID"
 provider_observed=$(printf '%s' "$previous_inspect" |
@@ -1260,6 +1385,10 @@ jq -e '
   (.outcome == "observed")
 ' <<<"$provider_observed" >/dev/null || fail "PROVIDER_STATE_INVALID"
 provider_enabled=$(jq -r '.providerEnabled' <<<"$provider_observed")
+if [ "$stopped_predecessor" = true ]; then
+  verify_stopped_predecessor_stable || fail "PROVIDER_STATE_INVALID"
+  publish_release_state
+fi
 
 # Register the transaction before creating any private snapshot or identity
 # file.  An interrupted pre-marker snapshot is otherwise indistinguishable
@@ -1547,6 +1676,9 @@ make_environment_candidate "$state/config.env.production" \
   "$previous_version" || fail "PROVIDER_STATE_INVALID"
 
 pending_predecessor_proof
+if [ "$stopped_predecessor" = true ]; then
+  verify_stopped_predecessor_stable || fail "PROVIDER_STATE_INVALID"
+fi
 printf '%s' "$previous_inspect" |
   timeout 30s python3 "$provider_helper" prepare \
     --run-key "$run_key" --state-root "$state_root" >/dev/null ||
@@ -1642,8 +1774,13 @@ rollback() {
 
 verify_predecessor_before_writers() {
   local current_container current_inspect
-  current_container=$(compose ps -q backend) ||
-    fail "PROVIDER_STATE_INVALID"
+  if [ "$stopped_predecessor" = true ]; then
+    verify_stopped_predecessor_stable || fail "PROVIDER_STATE_INVALID"
+    current_container=$previous_container
+  else
+    current_container=$(compose ps -q backend) ||
+      fail "PROVIDER_STATE_INVALID"
+  fi
   [ -n "$current_container" ] || fail "PROVIDER_STATE_INVALID"
   current_inspect=$(docker_container_inspect "$current_container" 2>/dev/null) ||
     fail "PROVIDER_STATE_INVALID"
@@ -1659,6 +1796,10 @@ pending_predecessor_proof
 validate_configuration_boundary "$state/config.env.production"
 write_provider_marker applying "$durable_disposition"
 target_image_proof_check
+if [ "$stopped_predecessor" = true ]; then
+  verify_stopped_predecessor_stable || fail "PROVIDER_STATE_INVALID"
+  verify_stopped_storage_stable || fail "PROVIDER_STATE_INVALID"
+fi
 mutation_started=true
 validate_configuration_boundary "$state/config.env.production"
 timeout 30s install -m 600 "$state/config.base-compose.yml" "$active_compose" ||
@@ -1701,6 +1842,7 @@ runtime_invariants_bounded "$target_id" "$revision" "$version" "$target_hash" \
   --target-image-proof "$target_image_proof" \
   >/dev/null 2>&1 || fail "PROVIDER_STATE_INVALID"
 pending_candidate_proof
+verify_stopped_storage_stable || fail "RECOVERY_REQUIRED"
 verify_public_contract "$public_url"
 run_safety_hook candidate "$image" "$target_id" \
   "$revision" "$version" "$target_hash"
@@ -1721,6 +1863,7 @@ runtime_invariants_bounded "$target_id" "$revision" "$version" "$target_hash" \
 pending_candidate_proof
 final_candidate_inspect=$(docker_container_inspect "$candidate_container") ||
   fail "PROVIDER_STATE_INVALID"
+verify_stopped_storage_stable || fail "RECOVERY_REQUIRED"
 [ "$(jq -er '.[0].Id' <<<"$final_candidate_inspect")" = "$candidate_container" ] &&
   [ "$(jq -er '.[0].State.StartedAt' <<<"$final_candidate_inspect")" = \
     "$candidate_started" ] ||

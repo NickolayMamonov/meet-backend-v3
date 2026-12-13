@@ -282,6 +282,7 @@ jobs:
           bash "$TOOLING_SCRIPTS/test-release-publish-tooling-routing.sh"
           bash "$TOOLING_SCRIPTS/test-test-vps-deploy-workflow.sh"
           sudo bash "$TOOLING_SCRIPTS/test-test-vps-provider-startup.sh"
+          sudo python3 -B "$TOOLING_SCRIPTS/test-test-vps-stopped-predecessor.py"
           sudo python3 "$TOOLING_SCRIPTS/test-test-vps-timepad-token.py"
           sudo python3 "$TOOLING_SCRIPTS/test-test-vps-locationiq-config.py"
           sudo python3 "$TOOLING_SCRIPTS/test-test-vps-locationiq-enable.py"
