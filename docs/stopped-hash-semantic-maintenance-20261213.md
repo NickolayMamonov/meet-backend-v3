@@ -196,3 +196,32 @@ Independent reviewer `c16b05bb-b89a-463c-9066-cb2918331d26` approved source comm
 Reviewer independently passed `AdmissionTests.test_bind_strings` and diff check.
 Final delivery includes this documentation-only completion record; exact final
 commit/tree confirmation is recorded in the delivery report.
+
+## Follow-up: confirmed mount-order instability (December 15)
+
+Coordinator authority `backend-mount-order-fix-state-20261215.md` records two
+passing admissions with unequal witnesses/raw backend records, differing only
+in backend Mounts array order. The deployment and diagnostic grants are consumed.
+The authorized caller scope now includes stopped-route inspection equality.
+
+- [x] Verify worktree 595 at a1db924 and preserve `.offline-tools/`.
+- [x] Share backend Mounts canonicalization between witness and stopped-route
+  shell equality, including both previous_inspect assignments.
+- [x] Add permutation, field-drift, malformed/duplicate and runtime regressions.
+- [x] Run serialized focused/native/workflow tests and syntax checks.
+- [ ] Commit scoped helper/test/caller/document changes locally.
+- [ ] Obtain independent exact-final-revision approval.
+
+Canonicalization sorts only backend top-level Mounts by unique absolute
+Destination, retaining every field/value. Other arrays retain their order.
+The helper CLI accepts private inspect JSON on stdin for the stopped-route
+caller. Healthy and target inspection paths retain their existing handling.
+
+Focused verification: native Windows 24 tests in 2.162s PASS (10 Linux-only
+skips); root Linux 24 tests in 265.986s PASS (1 Windows-only skip).
+The alternating-mount-order enabled-credential deployment fixture passed every
+stopped recheck and completed target verification. Existing real-drift and
+target-failure fixture coverage passed. Caller Bash syntax and diff check PASS.
+Serialized broader workflow PASS: 20 credential tests in 0.048s; 98 forward
+tests in 342.494s (2 optional Linux Compose CLI skips); public probe,
+closed-beta staged archive and retention fixtures PASS.

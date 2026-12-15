@@ -976,12 +976,19 @@ PY
   [ "$(compose ps -a -q backend)" = "$backend" ] || return 1
 }
 
+stopped_backend_inspect() {
+  docker_container_inspect "$previous_container" |
+    timeout 30s python3 -B "$script_dir/test-vps-stopped-predecessor.py" --canonical-inspect
+}
+
 verify_stopped_predecessor_stable() {
   local witness
   witness=$(stopped_predecessor_witness) || return 1
   [ "$witness" = "$previous_stopped_witness" ] || return 1
   [ "$(stopped_configuration_identity)" = "$previous_stopped_configuration" ] || return 1
-  [ "$(docker_container_inspect "$previous_container")" = "$previous_inspect" ]
+  local current_inspect
+  current_inspect=$(stopped_backend_inspect) || return 1
+  [ "$current_inspect" = "$previous_inspect" ]
 }
 
 stopped_configuration_identity() {
@@ -1320,7 +1327,7 @@ if [ "$stopped_predecessor" = true ]; then
     meet-production_postgres_data meet-production_uploads_data) ||
     fail "PROVIDER_STATE_INVALID"
   previous_container=$(compose ps -a -q backend)
-  previous_inspect=$(docker_container_inspect "$previous_container") ||
+  previous_inspect=$(stopped_backend_inspect) ||
     fail "PROVIDER_STATE_INVALID"
   previous_id=$(jq -er '.[0].Image' <<<"$previous_inspect") ||
     fail "PROVIDER_STATE_INVALID"
@@ -1374,6 +1381,11 @@ else
 fi
 previous_inspect=$(docker_container_inspect "$previous_container" 2>/dev/null) ||
   fail "PROVIDER_STATE_INVALID"
+if [ "$stopped_predecessor" = true ]; then
+  previous_inspect=$(printf '%s' "$previous_inspect" |
+    timeout 30s python3 -B "$script_dir/test-vps-stopped-predecessor.py" --canonical-inspect) ||
+    fail "PROVIDER_STATE_INVALID"
+fi
 provider_observed=$(printf '%s' "$previous_inspect" |
   timeout 30s python3 "$provider_helper" observe) ||
   fail "PROVIDER_STATE_INVALID"

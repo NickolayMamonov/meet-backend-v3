@@ -128,6 +128,36 @@ def fixture_bundle(endpoint="meetings"):
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_mount_order_canonicalization_preserves_all_values(self):
+        bundle = fixture_bundle()
+        mounts = bundle["backend"][0]["Mounts"]
+        mounts.append({"Type": "tmpfs", "Destination": "/tmp", "RW": True,
+                       "Options": {"fictional": ["preserved", 1]}})
+        baseline = stopped.admit(bundle)
+        reversed_bundle = copy.deepcopy(bundle)
+        reversed_bundle["backend"][0]["Mounts"].reverse()
+        self.assertEqual(stopped.admit(reversed_bundle), baseline)
+        self.assertEqual(bundle["backend"][0]["Mounts"], mounts)
+        for field, value in (("Source", "/other"), ("Type", "bind"), ("RW", False),
+                             ("Destination", "/elsewhere"), ("Options", {"changed": True}),
+                             ("ExtraField", "changed")):
+            changed = copy.deepcopy(bundle)
+            changed["backend"][0]["Mounts"][1][field] = value
+            with self.subTest(field=field):
+                try:
+                    self.assertNotEqual(stopped.admit(changed), baseline)
+                except ValueError:
+                    pass
+        for invalid in (None, {}, [None], [{}],
+                        [{"Destination": 1}], [{"Destination": ""}],
+                        [mounts[0], mounts[0]]):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises((ValueError, KeyError, TypeError)):
+                    stopped.canonical_inspect([{"Mounts": invalid}])
+        record = {"Mounts": list(reversed(mounts)), "Other": ["b", "a"]}
+        self.assertEqual(stopped.canonical_inspect([record]),
+                         [{"Mounts": mounts, "Other": ["b", "a"]}])
+
     def test_bind_strings(self):
         bundle = fixture_bundle()
         bundle["configHash"] = "9" * 64
@@ -582,6 +612,12 @@ if started and failure == "volume-drift":
     data["volumes"][0]["Mountpoint"] += "-changed"
 def output(value):
     if "--format" not in args:
+        if failure == "mount-order" and value is backend and not started:
+            counter = root / "mount-inspections"
+            count = int(counter.read_text()) + 1 if counter.exists() else 1
+            counter.write_text(str(count))
+            if count % 2:
+                value["Mounts"].reverse()
         print(json.dumps([value]))
         return
     fmt = args[args.index("--format") + 1]
@@ -869,6 +905,12 @@ sys.exit(subprocess.call(["bash"] + sys.argv[4:]))
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertIn(b'"providerEnabled":true', result.stdout)
         self.assertTrue((self.root / "credentials/firebase-service-account.json").exists())
+
+    def test_mount_order_changes_pass_every_stopped_recheck(self):
+        result, _ = self.run_deploy("mount-order", enabled=True, hash_drift=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(b"deployment=completed", result.stdout)
+        self.assertGreater(int((self.root / "mount-inspections").read_text()), 6)
 
     def test_semantically_equal_hash_drift_reaches_unchanged_target_checks(self):
         result, _ = self.run_deploy("hash-drift", workflow=True)
