@@ -42,6 +42,22 @@ def one(records):
     return records[0]
 
 
+def canonical_inspect(records):
+    """Preserve the complete backend record; Engine Mounts is unordered."""
+    record = one(records)
+    require(isinstance(record, dict))
+    mounts = record["Mounts"]
+    require(isinstance(mounts, list))
+    destinations = set()
+    for mount in mounts:
+        require(isinstance(mount, dict))
+        destination = mount["Destination"]
+        require(isinstance(destination, str) and destination.startswith("/")
+                and destination not in destinations)
+        destinations.add(destination)
+    return [record | {"Mounts": sorted(mounts, key=lambda mount: mount["Destination"])}]
+
+
 def keys(record, supported):
     require(isinstance(record, dict) and set(record) <= set(supported.split()))
 
@@ -264,7 +280,7 @@ def effective_config(bundle, backend, image, service):
 
 
 def admit(bundle):
-    backend = one(bundle["backend"])
+    backend = one(canonical_inspect(bundle["backend"]))
     image = one(bundle["image"])
     postgres = one(bundle["postgres"])
     rendered = bundle["rendered"]
@@ -408,7 +424,12 @@ def main():
     try:
         data = sys.stdin.buffer.read(LIMIT + 1)
         require(len(data) <= LIMIT)
-        print(admit(json.loads(data)))
+        parsed = json.loads(data)
+        if sys.argv[1:] == ["--canonical-inspect"]:
+            print(json.dumps(canonical_inspect(parsed), sort_keys=True, separators=(",", ":")))
+        else:
+            require(not sys.argv[1:])
+            print(admit(parsed))
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print("stopped predecessor admission failed", file=sys.stderr)
         return 1
