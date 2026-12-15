@@ -57,13 +57,15 @@ def fixture_bundle(endpoint="meetings"):
     test = ["CMD", "curl", "--fail", "--silent", "--show-error",
             "http://127.0.0.1:8080/" + endpoint]
     backend = {
-        "Id": OLD, "Created": "2026-12-01T10:00:00Z", "Image": OLD_IMAGE,
+        "Id": OLD, "Name": "/meet-production-backend-1",
+        "Created": "2026-12-01T10:00:00Z", "Image": OLD_IMAGE,
         "Config": {
             "Image": OLD_REF, "Labels": labels | {
                 "com.docker.compose.project": "meet-production",
                 "com.docker.compose.service": "backend", "com.docker.compose.config-hash": HASH},
             "Env": image["Config"]["Env"] + [f"{k}={v}" for k, v in env.items()],
             "User": "10001:10001", "Entrypoint": ["java", "-jar", "app.jar"], "Cmd": None,
+            "StopTimeout": 30,
             "Healthcheck": {"Test": test, "Interval": 30000000000, "Timeout": 5000000000,
                             "StartPeriod": 30000000000, "Retries": 3}},
         "State": {"Status": "exited", "Running": False, "Paused": False,
@@ -77,7 +79,12 @@ def fixture_bundle(endpoint="meetings"):
             "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
             "Tmpfs": {"/tmp": ""}, "Memory": 805306368, "NetworkMode": "meet-production_default",
             "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]}},
-        "NetworkSettings": {"Networks": {"meet-production_default": {}}, "Ports": {}},
+        "NetworkSettings": {"Networks": {"meet-production_default": {
+            "NetworkID": "6" * 64, "IPAMConfig": None, "Links": None, "DriverOpts": None,
+            "Aliases": ["meet-production-backend-1", "backend"],
+            "EndpointID": "", "IPAddress": "", "IPPrefixLen": 0, "Gateway": "",
+            "MacAddress": "", "IPv6Gateway": "", "GlobalIPv6Address": "",
+            "GlobalIPv6PrefixLen": 0}}, "Ports": {}},
         "Mounts": [{"Type": "volume", "Name": "meet-production_uploads_data",
                     "Source": "/var/lib/docker/volumes/meet-production_uploads_data/_data",
                     "Destination": "/data/uploads", "RW": True}],
@@ -99,6 +106,7 @@ def fixture_bundle(endpoint="meetings"):
         "security_opt": ["no-new-privileges:true"], "restart": "unless-stopped",
         "logging": {"driver": "local", "options": {"max-size": "10m", "max-file": "5"}},
         "mem_limit": 805306368, "tmpfs": ["/tmp"],
+        "stop_grace_period": "30s",
         "healthcheck": {"test": test, "interval": "30s", "timeout": "5s",
                         "start_period": "30s", "retries": 3},
         "ports": [{"host_ip": "127.0.0.1", "published": "8080", "target": 8080, "protocol": "tcp"}],
@@ -153,6 +161,9 @@ class AdmissionTests(unittest.TestCase):
                 bundle["backend"][0]["Config"]["Labels"][
                     "com.docker.compose.config-hash"] = bundle["configHash"]
                 self.assertEqual(len(stopped.admit(bundle)), 64)
+                bundle["backend"][0]["Config"]["Labels"][
+                    "com.docker.compose.config-hash"] = "9" * 64
+                self.assertEqual(len(stopped.admit(bundle)), 64)
 
     def test_both_production_healthchecks_and_image_inherited_environment(self):
         for endpoint in ("meetings", "actuator/health/readiness"):
@@ -166,7 +177,7 @@ class AdmissionTests(unittest.TestCase):
             lambda b: b["backend"][0]["State"].update(Paused=True),
             lambda b: b["backend"][0]["Config"].update(Image=TARGET),
             lambda b: b["backend"][0]["Config"]["Labels"].update(
-                {"com.docker.compose.config-hash": "2" * 64}),
+                {"com.docker.compose.config-hash": "invalid"}),
             lambda b: b["image"][0].update(Architecture="arm64"),
             lambda b: b["backend"][0]["Config"]["Env"].append("DB_PASSWORD=duplicate"),
             lambda b: b["environment"].append("UNMATCHED=setting"),
@@ -186,12 +197,247 @@ class AdmissionTests(unittest.TestCase):
             lambda b: b["postgres"][0]["Mounts"][0].update(Name="foreign"),
             lambda b: b["volumes"][0].update(Options={"device": "/foreign"}),
         ]
-        for index, mutate in enumerate(mutations):
-            with self.subTest(case=index):
+        for mismatch in (False, True):
+            for index, mutate in enumerate(mutations):
+                with self.subTest(case=index, mismatch=mismatch):
+                    bundle = fixture_bundle()
+                    if mismatch:
+                        bundle["configHash"] = "9" * 64
+                    mutate(bundle)
+                    with self.assertRaises((ValueError, KeyError)):
+                        stopped.admit(bundle)
+
+    def test_hash_drift_requires_supported_semantic_equivalence(self):
+        for endpoint in ("meetings", "actuator/health/readiness"):
+            bundle = fixture_bundle(endpoint)
+            original = stopped.admit(bundle)
+            bundle["configHash"] = "9" * 64
+            self.assertNotEqual(stopped.admit(bundle), original)
+            bundle["backend"][0]["Config"]["Labels"][
+                "com.docker.compose.config-hash"] = "8" * 64
+            self.assertEqual(len(stopped.admit(bundle)), 64)
+            bundle["backend"][0]["Config"]["StopTimeout"] = 10
+            with self.assertRaises(ValueError):
+                stopped.admit(bundle)
+            bundle["rendered"]["services"]["backend"].pop("stop_grace_period")
+            self.assertEqual(len(stopped.admit(bundle)), 64)
+
+    def test_hash_drift_rejects_behavior_security_and_unknown_settings(self):
+        # A matching hash retains the existing admission path, but is no longer
+        # a substitute for these checks when the two hashes diverge.
+        mutations = [
+            ("Config", "StopTimeout", 31),
+            ("Config", "WorkingDir", "/foreign"),
+            ("Config", "StopSignal", "SIGKILL"),
+            ("Config", "Hostname", "foreign"),
+            ("Config", "Domainname", "foreign"),
+            ("Config", "Tty", True),
+            ("Config", "OpenStdin", True),
+            ("Config", "ExposedPorts", {"9999/tcp": {}}),
+            ("Config", "UnknownFutureConfig", False),
+            ("HostConfig", "MemorySwap", -1),
+            ("HostConfig", "MemorySwappiness", 0),
+            ("HostConfig", "OomKillDisable", True),
+            ("HostConfig", "PidsLimit", 50),
+            ("HostConfig", "CpuQuota", 10000),
+            ("HostConfig", "Runtime", "custom"),
+            ("HostConfig", "CgroupnsMode", "host"),
+            ("HostConfig", "UsernsMode", "host"),
+            ("HostConfig", "MaskedPaths", []),
+            ("HostConfig", "ReadonlyPaths", []),
+            ("HostConfig", "Sysctls", {"net.ipv4.ip_forward": "1"}),
+            ("HostConfig", "Dns", ["1.1.1.1"]),
+            ("HostConfig", "ExtraHosts", ["foreign:127.0.0.1"]),
+            ("HostConfig", "DeviceRequests", [{"Count": -1}]),
+            ("HostConfig", "Binds", ["/foreign:/app"]),
+            ("HostConfig", "ConsoleSize", [False, False]),
+            ("HostConfig", "UnknownFutureHostSetting", False),
+        ]
+        for section, field, value in mutations:
+            with self.subTest(section=section, field=field):
                 bundle = fixture_bundle()
-                mutate(bundle)
-                with self.assertRaises((ValueError, KeyError)):
+                bundle["configHash"] = "9" * 64
+                bundle["backend"][0][section][field] = value
+                with self.assertRaises(ValueError):
                     stopped.admit(bundle)
+        unsupported = {
+            "stop_signal": "SIGTERM", "privileged": False, "cap_add": [],
+            "hostname": "foreign", "working_dir": "/app", "stdin_open": False,
+            "tty": False, "dns": [], "sysctls": {}, "ulimits": {},
+            "deploy": {}, "extends": {}, "secrets": [], "configs": [],
+            "devices": [], "network_mode": "default", "pid": "private",
+            "ipc": "private", "oom_kill_disable": False, "memswap_limit": 0,
+            "cpu_quota": 0, "pids_limit": 0, "unknown_future_setting": None,
+            "entrypoint": [], "command": [],
+        }
+        for field, value in unsupported.items():
+            with self.subTest(rendered=field):
+                bundle = fixture_bundle()
+                bundle["configHash"] = "9" * 64
+                bundle["rendered"]["services"]["backend"][field] = value
+                with self.assertRaises(ValueError):
+                    stopped.admit(bundle)
+        nested = [
+            lambda b: b["rendered"]["services"]["backend"]["healthcheck"].update(start_interval="5s"),
+            lambda b: b["backend"][0]["Config"]["Healthcheck"].update(StartInterval=1),
+            lambda b: b["backend"][0]["Config"]["Healthcheck"].update(StartInterval=False),
+            lambda b: b["rendered"]["services"]["backend"]["ports"][0].update(app_protocol="http"),
+            lambda b: b["rendered"]["services"]["backend"]["networks"].update(default={"aliases": ["foreign"]}),
+            lambda b: b["rendered"]["networks"]["default"].update(driver_opts={"x": "y"}),
+            lambda b: b["rendered"]["networks"]["default"].update(ipam={"config": [{"subnet": "10.0.0.0/8"}]}),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(Aliases=["backend", "foreign"]),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(Aliases=["backend"]),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(Aliases=[]),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].pop("Aliases"),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(DNSNames=["foreign"]),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(IPAMConfig={"IPv4Address": "10.0.0.2"}),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(DriverOpts={"foreign": "setting"}),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(MacAddress="02:00:00:00:00:01"),
+            lambda b: b["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].update(UnknownFutureEndpoint=None),
+            lambda b: b["backend"][0].update(Name="/foreign"),
+            lambda b: b["image"][0]["Config"].update(Hostname="foreign"),
+            lambda b: b["image"][0]["Config"].update(Domainname="foreign"),
+            lambda b: b["image"][0]["Config"].update(AttachStdin=True),
+            lambda b: b["image"][0]["Config"].update(AttachStdout=True),
+            lambda b: b["image"][0]["Config"].update(AttachStderr=True),
+            lambda b: b["rendered"]["services"]["backend"]["volumes"][0].update(volume={"nocopy": True}),
+            lambda b: b["rendered"]["services"]["backend"]["volumes"][0].update(consistency="cached"),
+            lambda b: b["rendered"]["volumes"]["uploads_data"].update(driver_opts={"device": "/foreign"}),
+            lambda b: b["backend"][0]["Mounts"][0].update(Propagation="shared"),
+            lambda b: b["backend"][0]["HostConfig"]["RestartPolicy"].update(MaximumRetryCount=3),
+            lambda b: b["backend"][0]["HostConfig"]["RestartPolicy"].update(MaximumRetryCount=False),
+            lambda b: b["backend"][0]["HostConfig"].update(Mounts=[{
+                "Type": "volume", "Source": "meet-production_uploads_data",
+                "Target": "/data/uploads", "VolumeOptions": {"Subpath": "foreign"}}]),
+        ]
+        for index, mutate in enumerate(nested):
+            with self.subTest(nested=index):
+                bundle = fixture_bundle()
+                bundle["configHash"] = "9" * 64
+                mutate(bundle)
+                with self.assertRaises(ValueError):
+                    stopped.admit(bundle)
+
+    def test_hash_drift_supports_explicit_engine_defaults(self):
+        bundle = fixture_bundle()
+        bundle["configHash"] = "9" * 64
+        backend = bundle["backend"][0]
+        backend["Config"].update(
+            WorkingDir="/app", StopSignal="SIGTERM", ExposedPorts={"8080/tcp": {}},
+            Hostname=OLD[:12], AttachStdout=True, AttachStderr=True, Tty=False)
+        bundle["image"][0]["Config"].update(
+            WorkingDir="/app", StopSignal="SIGTERM", ExposedPorts={"8080/tcp": {}},
+            Hostname="", Domainname="", AttachStdin=False, AttachStdout=False,
+            AttachStderr=False)
+        backend["HostConfig"].update(
+            MemorySwap=1610612736, MemorySwappiness=None, PidsLimit=None,
+            Runtime="runc", CgroupnsMode="private", ShmSize=67108864,
+            CpuQuota=0, Dns=[], Sysctls={}, ConsoleSize=[0, 0], Mounts=[{
+                "Type": "volume", "Source": "meet-production_uploads_data",
+                "Target": "/data/uploads", "ReadOnly": False,
+                "VolumeOptions": {"NoCopy": False}}])
+        backend["NetworkSettings"]["Networks"]["meet-production_default"].update(
+            IPAMConfig=None, Links=None, DriverOpts=None, GwPriority=0,
+            NetworkID="6" * 64, EndpointID="", MacAddress="", IPAddress="",
+            IPPrefixLen=0, Gateway="", IPv6Gateway="", GlobalIPv6Address="",
+            GlobalIPv6PrefixLen=0, Aliases=["meet-production-backend-1", "backend"],
+            DNSNames=["meet-production-backend-1", "backend", OLD[:12]])
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+        backend["HostConfig"]["CpuQuota"] = False
+        with self.assertRaises(ValueError):
+            stopped.admit(bundle)
+
+    def test_hash_drift_legacy_dynamic_endpoint_profile(self):
+        bundle = fixture_bundle()
+        bundle["configHash"] = "9" * 64
+        endpoint = bundle["backend"][0]["NetworkSettings"]["Networks"]["meet-production_default"]
+        endpoint.update(
+            EndpointID="7" * 64, IPAddress="172.20.0.2", IPPrefixLen=16,
+            Gateway="172.20.0.1", MacAddress="02:42:ac:14:00:02",
+            Aliases=["backend", "meet-production-backend-1", OLD, OLD[:12]],
+            DNSNames=["meet-production-backend-1", "backend", OLD[:12], OLD])
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+        mutations = [
+            {"MacAddress": "02:42:ac:14:00:03"},  # Valid MAC, wrong assigned IPv4.
+            {"MacAddress": "06:42:ac:14:00:02"},  # Arbitrary/random MAC unsupported.
+            {"IPAddress": "not-an-address"},
+            {"IPAddress": "172.20.0.999"},
+            {"IPPrefixLen": 0}, {"IPPrefixLen": 33}, {"IPPrefixLen": False},
+            {"IPPrefixLen": "16"},
+            {"IPAddress": "", "IPPrefixLen": 16},
+            {"Gateway": "not-an-address"}, {"Gateway": "10.0.0.1"},
+            {"Gateway": ""}, {"Gateway": "172.20.0.0"},
+            {"Gateway": "172.20.255.255"}, {"Gateway": "172.20.0.2"},
+            {"IPAddress": "172.20.0.0", "MacAddress": "02:42:ac:14:00:00"},
+            {"IPAddress": "172.20.255.255", "MacAddress": "02:42:ac:14:ff:ff"},
+            {"IPAddress": "", "IPPrefixLen": 0, "MacAddress": ""},
+            {"IPAMConfig": {"IPv4Address": "172.20.0.2"}},
+            {"EndpointID": "invalid"}, {"EndpointID": ""}, {"NetworkID": "invalid"},
+            {"DNSNames": ["backend"]}, {"DNSNames": []},
+            {"Aliases": ["backend", "meet-production-backend-1", "foreign"]},
+            {"Aliases": ["backend", "meet-production-backend-1", "backend"]},
+        ]
+        for update in mutations:
+            with self.subTest(update=update):
+                changed = copy.deepcopy(bundle)
+                changed["backend"][0]["NetworkSettings"]["Networks"][
+                    "meet-production_default"].update(update)
+                with self.assertRaises(ValueError):
+                    stopped.admit(changed)
+        for field in ("IPAMConfig", "Links", "DriverOpts"):
+            changed = copy.deepcopy(bundle)
+            changed["backend"][0]["NetworkSettings"]["Networks"][
+                "meet-production_default"].pop(field)
+            with self.assertRaises(ValueError):
+                stopped.admit(changed)
+        endpoint["MacAddress"] = ""
+        endpoint["DNSNames"] = None
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+        endpoint.pop("DNSNames")
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+        bundle["backend"][0]["Name"] = "/meet-production_backend_1"
+        endpoint["Aliases"] = ["backend", "meet-production_backend_1", OLD]
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+
+    def test_witness_binds_both_hashes_whole_config_environment_and_inspect(self):
+        for mismatch in (False, True):
+            original = fixture_bundle()
+            if mismatch:
+                original["configHash"] = "9" * 64
+            witness = stopped.admit(original)
+            mutations = [
+                lambda b: b.update(configHash="8" * 64),
+                lambda b: b["backend"][0]["Config"]["Labels"].update(
+                    {"com.docker.compose.config-hash": "7" * 64}),
+                lambda b: b["environment"].reverse(),
+                lambda b: b["rendered"]["services"]["postgres"].update(metadata="changed"),
+                lambda b: b["backend"][0].update(RestartCount=1),
+                lambda b: b["volumes"][0].update(CreatedAt="changed"),
+            ]
+            for mutate in mutations:
+                bundle = copy.deepcopy(original)
+                mutate(bundle)
+                self.assertNotEqual(stopped.admit(bundle), witness)
+
+    def test_matching_hash_keeps_prior_admission_profile(self):
+        bundle = fixture_bundle()
+        # This correction grants semantic fallback only for unequal hashes.
+        # It does not impose the new bounded profile on existing matching ones.
+        bundle["backend"][0]["Config"]["StopTimeout"] = 10
+        bundle["rendered"]["services"]["backend"]["stop_signal"] = "SIGTERM"
+        self.assertEqual(len(stopped.admit(bundle)), 64)
+        bundle["configHash"] = "9" * 64
+        with self.assertRaises(ValueError):
+            stopped.admit(bundle)
 
     def test_witness_binds_created_storage_restart_but_not_pg_health_log(self):
         original = fixture_bundle()
@@ -206,12 +452,18 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(stopped.admit(original), witness)
 
     def test_cli_malformed_input_is_redacted(self):
-        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "test-vps-stopped-predecessor.py")],
-                                input=b'{"secret":"FICTIONAL_SECRET"}', capture_output=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.replace(b"\r\n", b"\n"),
-                         b"stopped predecessor admission failed\n")
-        self.assertEqual(result.stdout, b"")
+        unsupported = fixture_bundle()
+        unsupported["configHash"] = "9" * 64
+        unsupported["rendered"]["services"]["backend"]["SECRET_UNKNOWN_FIELD"] = "FICTIONAL_SECRET"
+        for data in (b'{"secret":"FICTIONAL_SECRET"}',
+                     json.dumps(unsupported).encode()):
+            result = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "test-vps-stopped-predecessor.py")],
+                input=data, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.replace(b"\r\n", b"\n"),
+                             b"stopped predecessor admission failed\n")
+            self.assertEqual(result.stdout, b"")
 
     def test_workflow_dispatch_restrictions_and_default(self):
         if sys.platform != "linux":
@@ -300,6 +552,14 @@ if args[:1] == ["ps"]:
     count_file.write_text(str(count))
     if (failure == "drift" and count >= 2) or (failure == "late-drift" and count >= 6):
         data["backend"][0]["Created"] += "-changed"
+        (root / "data.json").write_text(json.dumps(data))
+    if count >= 6 and failure in ("late-current-hash", "late-stored-hash", "late-semantic"):
+        if failure == "late-current-hash":
+            data["configHash"] = "8" * 64
+        elif failure == "late-stored-hash":
+            data["backend"][0]["Config"]["Labels"]["com.docker.compose.config-hash"] = "7" * 64
+        else:
+            data["backend"][0]["Config"]["StopTimeout"] = 31
         (root / "data.json").write_text(json.dumps(data))
     if (failure == "file-drift" and count == 2) or (failure == "late-file-drift" and count == 6):
         path = root / "active/active-runtime.override.yml"
@@ -405,8 +665,10 @@ class RuntimeTests(unittest.TestCase):
         return path
 
     def run_deploy(self, failure="", endpoint="meetings", options=None, workflow=False,
-                   enabled=False, healthy=False):
+                   enabled=False, healthy=False, hash_drift=False):
         data = fixture_bundle(endpoint)
+        if hash_drift:
+            data["configHash"] = "9" * 64
         if healthy:
             data["backend"][0]["State"].update(
                 Running=True, Status="running", Health={"Status": "healthy"}, FinishedAt="")
@@ -472,8 +734,11 @@ class RuntimeTests(unittest.TestCase):
             data["backend"][0]["Config"]["Env"].remove("GEOCODER_ENABLED=false")
         elif failure == "running":
             data["backend"][0]["State"].update(Running=True, Status="running")
-        elif failure == "config":
+        elif failure in ("config", "hash-drift", "late-current-hash",
+                         "late-stored-hash", "late-semantic"):
             data["configHash"] = "9" * 64
+            if failure == "config":
+                data["backend"][0]["Config"]["StopTimeout"] = 10
         elif failure == "postgres":
             data["postgres"][0]["State"]["Health"]["Status"] = "unhealthy"
         elif failure == "healthcheck":
@@ -536,10 +801,19 @@ sys.exit(subprocess.call(["bash"] + sys.argv[4:]))
         self.assertEqual(terminal["outcome"], "committed")
 
     def test_readiness_predecessor_and_enabled_credential_semantics(self):
-        result, _ = self.run_deploy(endpoint="actuator/health/readiness", enabled=True)
+        result, _ = self.run_deploy(
+            endpoint="actuator/health/readiness", enabled=True, hash_drift=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertIn(b'"providerEnabled":true', result.stdout)
         self.assertTrue((self.root / "credentials/firebase-service-account.json").exists())
+
+    def test_semantically_equal_hash_drift_reaches_unchanged_target_checks(self):
+        result, _ = self.run_deploy("hash-drift", workflow=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(b"deployment=completed", result.stdout)
+        self.assertEqual(len([c for c in self.trace if "up" in c]), 1)
+        self.assertTrue(any(c[:2] == ["exec", NEW] for c in self.trace))
+        self.assertTrue((self.root / "http-trace").exists())
 
     def test_existing_healthy_ordinary_route_without_optin(self):
         result, _ = self.run_deploy(healthy=True, options=[
@@ -566,7 +840,7 @@ sys.exit(subprocess.call(["bash"] + sys.argv[4:]))
                         "stop", "pg-restart", "volume-drift"):
             with self.subTest(failure=failure):
                 self.setUp()
-                result, _ = self.run_deploy(failure)
+                result, _ = self.run_deploy(failure, hash_drift=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len([c for c in self.trace if "up" in c]), 1)
                 self.assertEqual(len([c for c in self.trace if "stop" in c]), 1)
@@ -577,7 +851,8 @@ sys.exit(subprocess.call(["bash"] + sys.argv[4:]))
                 self.assertFalse((self.root / "states/123456789-1-final-deploy/terminal.json").exists())
 
     def test_last_prewrite_witness_rejects_drift_without_service_mutation(self):
-        for failure in ("late-drift", "late-file-drift", "late-ambiguous"):
+        for failure in ("late-drift", "late-file-drift", "late-ambiguous",
+                        "late-current-hash", "late-stored-hash", "late-semantic"):
             with self.subTest(failure=failure):
                 self.setUp()
                 result, initial_env = self.run_deploy(failure)
