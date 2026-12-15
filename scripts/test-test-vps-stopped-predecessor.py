@@ -128,6 +128,66 @@ def fixture_bundle(endpoint="meetings"):
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_bind_strings(self):
+        bundle = fixture_bundle()
+        bundle["configHash"] = "9" * 64
+        backend = bundle["backend"][0]
+        target = "/run/secrets/meet-firebase-service-account.json"
+        source = "/fixture/credential.json"
+        bundle["rendered"]["services"]["backend"]["volumes"].append(
+            {"type": "bind", "source": source, "target": target, "read_only": True})
+        backend["Mounts"].append(
+            {"Type": "bind", "Source": source, "Destination": target, "RW": False})
+        uploads = "meet-production_uploads_data:/data/uploads:rw"
+        credential = f"{source}:{target}:ro"
+        host = backend["HostConfig"]
+        host["Binds"] = [uploads, credential]
+        self.assertRegex(stopped.admit(bundle), r"^[0-9a-f]{64}$")
+        mixed = copy.deepcopy(bundle)
+        mixed_host = mixed["backend"][0]["HostConfig"]
+        mixed_host["Binds"] = [uploads]
+        typed_credential = {
+            "Type": "bind", "Source": source, "Target": target, "ReadOnly": True}
+        mixed_host["Mounts"] = [typed_credential]
+        self.assertRegex(stopped.admit(mixed), r"^[0-9a-f]{64}$")
+        for typed_entries in (
+                [typed_credential, typed_credential],
+                [dict(typed_credential, Source="/other")],
+                [dict(typed_credential, ReadOnly=False)],
+                [dict(typed_credential, VolumeOptions={})]):
+            bad = copy.deepcopy(mixed)
+            bad["backend"][0]["HostConfig"]["Mounts"] = typed_entries
+            with self.assertRaises(ValueError):
+                stopped.admit(bad)
+        for entries in (
+                [uploads.replace(":rw", ":ro"), credential],
+                [uploads, credential.replace(":ro", ":rw")],
+                [uploads, credential.replace(source, "/other")],
+                [uploads, credential.replace(target, "/other")],
+                [uploads, credential + ",z"], [uploads, credential + ",rprivate"],
+                [uploads, credential + ",ro"], [uploads, credential, credential],
+                [uploads, "malformed"], [uploads, None], credential, {},
+                [uploads, credential.rsplit(":", 1)[0]]):
+            with self.subTest(entries=entries):
+                bad = copy.deepcopy(bundle)
+                bad["backend"][0]["HostConfig"]["Binds"] = entries
+                with self.assertRaises((ValueError, TypeError)):
+                    stopped.admit(bad)
+        for typed in (
+                {"Type": "bind", "Source": source, "Target": target, "ReadOnly": True},
+                {"Type": "bind", "Source": "/other", "Target": target, "ReadOnly": True}):
+            bad = copy.deepcopy(bundle)
+            bad["backend"][0]["HostConfig"]["Mounts"] = [typed]
+            with self.assertRaises(ValueError):
+                stopped.admit(bad)
+        bad = copy.deepcopy(bundle)
+        bad["backend"][0]["Mounts"][1]["RW"] = True
+        with self.assertRaises(ValueError):
+            stopped.admit(bad)
+        reordered = copy.deepcopy(bundle)
+        reordered["backend"][0]["HostConfig"]["Binds"].reverse()
+        self.assertNotEqual(stopped.admit(bundle), stopped.admit(reordered))
+
     @unittest.skipUnless(sys.platform == "win32", "native Windows Compose serialization check")
     def test_actual_compose_config_without_daemon(self):
         docker = shutil.which("docker")
@@ -689,6 +749,9 @@ class RuntimeTests(unittest.TestCase):
             data["rendered"]["services"]["backend"]["volumes"].append({
                 "type": "bind", "source": str(credential), "read_only": True,
                 "target": env["APP_PUSH_CREDENTIALS_FILE"], "bind": {"create_host_path": False}})
+            data["backend"][0]["HostConfig"]["Binds"] = [
+                "meet-production_uploads_data:/data/uploads:rw",
+                f"{credential}:{env['APP_PUSH_CREDENTIALS_FILE']}:ro"]
         data["environment"] = [f"{k}={v}" for k, v in env.items()]
         data["backend"][0]["Config"]["Env"] = ["PATH=/usr/bin:/bin"] + data["environment"]
         initial_env = "\n".join(data["environment"]) + "\n"
