@@ -1,0 +1,147 @@
+# Stopped predecessor hash semantic maintenance
+
+Scope: local correction on `268bb48f3ec2df52741ec790d8b08527d54bc824`.
+Only the stopped helper, its tests and this document may change.
+
+## Checklist
+
+- [x] Read operator authorization, execution evidence, helper, tests, production
+  Compose, Dockerfile, shell witness/recheck integration and prior verification.
+- [x] Implement explicit fail-closed effective-setting comparison.
+- [x] Add semantic drift, unsupported-setting, witness and prewriter regressions.
+- [x] Run focused root Linux tests and relevant offline contracts/syntax checks.
+- [x] Obtain independent working-diff review and address findings.
+- [x] Verify delivery scope: only the two scripts and this document.
+
+The supplied session CWD was an older unrelated dirty worktree. The coordinator
+explicitly authorized normal `kent worktree enter 595` after the edit guard
+blocked cross-worktree editing. No manual metadata change was made; the older
+dirty worktree is untouched. Preserve untracked `.offline-tools/`.
+
+The deployed hash discrepancy has no established root cause. No server,
+network, provider, device, GitHub, SQL or deployment action is authorized here.
+All admission data remains in memory; errors stay redacted.
+
+## Supported fallback profile
+
+Only unequal, well-formed 64-hex hashes use the new semantic proof. The previous
+matching-hash admission profile is retained. Every previous admission check
+still executes, including all target runtime checks in the unchanged caller.
+
+The additional proof admits only the existing production service shape:
+immutable image, inherited entrypoint/empty command, image-plus-rendered env,
+fixed user/hardening, bounded logging, memory limit, `/tmp` tmpfs, the two
+existing exact health commands, loopback TCP port, named default network and
+uploads volume, plus the optional existing read-only credential bind.
+Network endpoints require the exact generated service/container alias set
+after excluding optional full/short container IDs. Missing/custom aliases
+reject; optional DNS names must match that set (absent/null is supported for
+older/stopped Engine serialization). Static IPAM, links and driver options
+reject. The coordinator explicitly approved a bounded legacy dynamic-endpoint
+profile: validated retained IPv4/prefix/gateway and endpoint ID, with MAC empty
+or exactly `02:42` plus assigned IPv4 bytes. Arbitrary/random MAC variants
+reject. This is a supported effective-default shape, not proof of MAC provenance
+or actual server compatibility; no live observation was authorized or made.
+Stop timeout must match rendered positive whole seconds (Compose's omitted
+default is 10 seconds; production explicitly sets 30). Inherited working
+directory, stop signal and exposed ports must match image inspect. Unknown
+service/runtime fields, nested options and nondefault unhandled Engine
+resource/security settings reject, including falsy unknown settings.
+
+Build/dependency metadata is creation-only: it does not change this stopped
+container, and the unchanged caller recreates only backend with
+`--no-build --no-deps --pull never`. Docker-generated hostname is accepted only
+as the container ID prefix. Explicit Engine defaults are type-sensitive;
+unsupported Engine versions/default serialization intentionally fail closed.
+Native daemonless Compose rendering exposed explicit `entrypoint`/`command`
+nulls and empty network `ipam`; these exact defaults are supported, not
+nonempty overrides.
+
+The witness now additionally binds the current calculated hash and complete
+current environment input. The stored label hash remains bound through the
+whole inspect record. The unchanged shell rechecks this witness and trusted
+file/container identities under its existing lock before protected writers;
+no new shell inputs or live observations were needed.
+
+## Verification history (December 15, after operator service restart)
+
+- Earlier root Linux run: 19 tests, 18 passed, one native-Windows-only skip.
+- Native Compose initially exposed unsupported serialized defaults; corrected
+  the bounded schema and reran its daemonless fixture successfully.
+- An initial local test attempt omitted `jq.exe` from its explicit PATH and
+  failed; corrected runs use the existing untracked adapters unchanged.
+- The prior reviewer stream/runtime was lost around the operator's Kent
+  restart; no review success is inferred from that attempt.
+- Independent reviewer `c16b05bb-b89a-463c-9066-cb2918331d26` identified missing
+  endpoint-alias comparison and boolean-as-zero acceptance in health
+  start-interval/restart retry defaults. Both were corrected with negative
+  regressions and explicit default endpoint positives. Follow-up findings
+  tightened required aliases, coherent dynamic endpoint tuples and image
+  defaults. Static re-review found no remaining blocker; exact-head closure
+  follows the local commit.
+- Updated root Linux run before those review corrections: 20 tests, 19 passed,
+  one Windows-only skip, 211.993 seconds. Native Windows: 20 tests, 11 passed,
+  nine Linux-only skips, including actual daemonless Compose rendering/hash.
+- Provider startup/TERM/INT/HUP fixture passed. Broader workflow sweep initially
+  failed an unrelated forward-reconcile `pointer-ready`/EMFILE publication
+  assertion; that exact test subsequently passed both in the worktree and a
+  mode-preserving Linux archive of the unmodified base.
+- Extra state-admission suite: Windows-backed checkout gives executable bits
+  to retained historical nonexecutable fixtures (38 pass, two errors). A
+  mode-preserving Linux archive resolves those errors (39 pass, one failure),
+  but its isolated historical-oracle PATH cannot run the preexisting Windows
+  jq adapter (exit 127). No permission or source check was relaxed. This
+  supplementary suite is environment-blocked, not counted as passing.
+- A second overlapping root sweep failed a different forward-reconcile
+  pinned-ancestor identity assertion. The isolated sequential full workflow
+  sweep then **passed** without source/test-oracle changes: credential 20/20,
+  forward-reconcile 98 tests (96 passed, two optional Linux Compose CLI skips),
+  public probes, staged closed-beta compatibility and retention all passed.
+  Root fixture suites are serialized because they observe shared pinned
+  ancestors; no assertion/production permission check was weakened.
+
+Verification uses installed Ubuntu WSL Python as root and the preexisting
+`.offline-tools/jq`/`git` adapters, with the installed WinGet jq directory and
+Windows Git directory on PATH. The workflow sweep uses the existing
+`.offline-tools/run-retention.sh` same-filesystem fixture runner. These
+untracked tools were not edited. The default `/bin/sh` shell and Windows Store
+`python` alias were unavailable; commands use explicit `cmd.exe`, Ubuntu WSL
+and installed Windows Python paths instead. No tools were downloaded.
+
+## Final verification
+
+On the final Python source/test bytes:
+
+```text
+Root Ubuntu WSL focused suite:
+Ran 21 tests in 212.871s
+OK (skipped=1)  # Windows-only daemonless Compose fixture
+
+Native Windows focused suite:
+Ran 21 tests in 1.931s
+OK (skipped=9)  # Linux workflow shell and root runtime fixtures
+```
+
+Final tests cover the approved dynamic endpoint profile, exact generated
+aliases, custom/missing aliases and static IP/MAC/invalid endpoint rejection,
+typed nested defaults (including boolean console dimensions), stop grace,
+behavior/security mismatch, unsupported fields, both hash witnesses,
+last-prewriter drift, enabled credentials and unchanged target failure checks.
+Python AST parsing, unchanged caller Bash syntax and `git diff --check` passed.
+The isolated full workflow sweep above passed. The supplementary retained
+historical-oracle suite remains environment-blocked, not green.
+
+Exact commit/tree, changed-file hashes and independent exact-head review
+closure are supplied in the final handoff after committing this document.
+
+## Limits
+
+This is offline source/test evidence, not live Engine compatibility or release
+readiness evidence. Actual Docker Compose **rendering/hash only** was checked
+without a daemon; actual Engine inspect is represented by fixtures. The helper
+intentionally rejects unsupported fields/default variants rather than inferring
+equivalence. PostgreSQL/volume witnesses are identity/storage evidence, not SQL
+or row-level preservation proof. No source was fetched or pushed, no hashes or
+active configs were rewritten, and no new server/device/provider/network/SQL
+operation or deployment was performed. Deployment and diagnostic grants remain
+consumed; another deployment still requires separate explicit authorization.
