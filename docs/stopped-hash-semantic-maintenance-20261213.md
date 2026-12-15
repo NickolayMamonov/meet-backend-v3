@@ -145,3 +145,47 @@ or row-level preservation proof. No source was fetched or pushed, no hashes or
 active configs were rewritten, and no new server/device/provider/network/SQL
 operation or deployment was performed. Deployment and diagnostic grants remain
 consumed; another deployment still requires separate explicit authorization.
+
+## Follow-up: declared Engine Binds representation (December 15)
+
+The coordinator supplied new redacted deployment/diagnostic evidence in
+`backend-semantic-fix-deploy-authority-20261215.md`: the separately authorized
+deployment and read-only diagnostic are both consumed. All admission requires
+completed except the `HostConfig.Binds` default restriction. No actual Binds
+values were observed by this implementation agent or inferred from that fact.
+
+Existing semantic-comparator authorization covers a bounded local correction
+for explicitly declared bind-string representations. Do not ignore nonempty
+Binds: prove exact declared source/target/access with a closed option set,
+consistent effective mounts and typed Mounts, rejecting unmatched, duplicate,
+ambiguous, conflicting and malformed entries. Matching-hash historical behavior
+and target checks remain unchanged. No caller/live/network/GitHub/server/
+provider/device/SQL/HTTP/deploy actions are authorized.
+
+- [x] Read new authority and verify worktree 595 at clean tracked HEAD
+  `4774dab970a6eed4207a439582671f178c83afc3`; preserve `.offline-tools/`.
+- [x] Read mount source/tests and define the narrow supported representation.
+- [x] Implement comparator and positive/negative/witness/runtime regressions.
+
+Supported strings use exactly `source:target:rw` or `source:target:ro`.
+Each entry resolves to one declared mount with exact source and access.
+Additional options reject. Duplicate destinations across Binds and typed Mounts
+reject, including equivalent duplicates. Effective mounts continue through the
+existing exact reconciliation. Generated fixtures exercise named volumes and
+credential binds; actual deployment serialization values are unknown.
+
+Focused verification: native Windows 22 tests, 1.987s, PASS (9 Linux-only skips);
+root Linux 22 tests, 230.786s, PASS (1 Windows-only skip). After adding mixed
+typed/string representation cases, native AdmissionTests: 14 tests, 1.936s,
+PASS (1 Linux-only skip). Caller Bash syntax and `git diff --check` PASS.
+The historical supplementary state-admission suite has the previously recorded
+Windows executable-mode / isolated-PATH jq adapter environment limitation.
+Serialized broader workflow PASS: 20 credential tests; 98 forward tests in
+238.266s (2 optional Linux Compose CLI skips); public probe, staged closed-beta
+and retention fixtures PASS.
+
+- [x] Run serialized focused Linux/native and relevant workflow verification.
+- [ ] Obtain independent exact-final-commit review (reuse reviewer
+  `c16b05bb-b89a-463c-9066-cb2918331d26` if available).
+- [ ] Commit only the two Python files and this document; report exact
+  commit/tree/changed-file hashes/results/limitations without pushing.

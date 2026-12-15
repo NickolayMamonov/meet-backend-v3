@@ -204,7 +204,7 @@ def effective_config(bundle, backend, image, service):
         "Cgroup": ("",), "CgroupParent": ("",), "ContainerIDFile": ("",),
         "CpusetCpus": ("",), "CpusetMems": ("",), "Isolation": ("",),
         "Runtime": ("runc",), "ShmSize": (67108864,), "StorageOpt": (None, {}),
-        "Sysctls": (None, {}), "VolumeDriver": ("",), "Binds": (None, []),
+        "Sysctls": (None, {}), "VolumeDriver": ("",),
         "ConsoleSize": ([0, 0],), "Annotations": (None, {}),
         "MaskedPaths": ([
             "/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore",
@@ -217,14 +217,38 @@ def effective_config(bundle, backend, image, service):
     })
     defaults(host, """ReadonlyRootfs Init Privileged PidMode IpcMode RestartPolicy
              LogConfig CapDrop SecurityOpt Tmpfs Memory NetworkMode PortBindings
-             Mounts""", host_defaults)
-    for mount in host.get("Mounts", []):
+             Mounts Binds""", host_defaults)
+    # Both Engine creation representations must resolve to declared mounts.
+    # Effective mounts are independently reconciled by admit().
+    represented = set()
+    binds = host.get("Binds")
+    require(binds is None or isinstance(binds, list))
+    for binding in binds or []:
+        require(isinstance(binding, str))
+        parts = binding.split(":")
+        require(len(parts) == 3)
+        source, target, mode = parts
+        require(mode in ("rw", "ro"))
+        expected = one([m for m in service["volumes"] if m["target"] == target])
+        declared_source = (rendered["volumes"][expected["source"]]["name"]
+                           if expected["type"] == "volume" else expected["source"])
+        require(source == declared_source and bool(source)
+                and mode == ("ro" if expected.get("read_only", False) else "rw")
+                and target not in represented)
+        represented.add(target)
+    typed_mounts = host.get("Mounts", [])
+    require(isinstance(typed_mounts, list))
+    for mount in typed_mounts:
         keys(mount, "Type Source Target ReadOnly BindOptions VolumeOptions")
+        require(mount["Target"] not in represented)
+        represented.add(mount["Target"])
         expected = one([m for m in service["volumes"] if m["target"] == mount["Target"]])
         source = (rendered["volumes"][expected["source"]]["name"]
                   if expected["type"] == "volume" else expected["source"])
         require(mount["Type"] == expected["type"] and mount["Source"] == source
                 and mount.get("ReadOnly", False) is expected.get("read_only", False))
+        require(("VolumeOptions" not in mount if expected["type"] == "bind"
+                 else "BindOptions" not in mount))
         defaults(mount.get("BindOptions", {}), "", {
             "Propagation": ("rprivate",), "NonRecursive": (False,),
             "CreateMountpoint": (False,),
