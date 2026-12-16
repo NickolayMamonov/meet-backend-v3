@@ -102,7 +102,8 @@ class IngestionService(
                 is ProviderFetchResult.Incomplete -> finishIncomplete(run, fetched.reason)
                 is ProviderFetchResult.Complete -> {
                     val candidate = fetched.accepted.firstOrNull {
-                        TimepadCoordinateEnrichment.needsPoint(it, savedVenues[it.sourceExternalId])
+                        TimepadCoordinateEnrichment.needsPoint(it, savedVenues[it.sourceExternalId]) &&
+                            TimepadVenueMatcher.parseInput(it.address) != null
                     }
                     val prepared = candidate?.let {
                         try {
