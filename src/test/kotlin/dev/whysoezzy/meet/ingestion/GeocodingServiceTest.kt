@@ -386,6 +386,29 @@ class GeocodingServiceTest {
         ObjectMapper(),
     )
 
+    @Test
+    fun `observed address forms use generated exact candidates in one request each`() {
+        for ((input, road, house) in listOf(
+            Triple("ул.Волочаевская 5, к.1", "Волочаевская улица", "5к1"),
+            Triple("Ленинградский проспект, д. 36, стр. 41", "Ленинградский проспект", "36с41"),
+        )) {
+            val calls = AtomicInteger()
+            val server = server {
+                calls.incrementAndGet()
+                eligible("55.0", "37.0")
+                    .replace("Новодмитровская улица", road).replace("1 стр 1", house)
+            }
+            val service = service(server)
+            try {
+                assertEquals(Coordinates(55.0, 37.0), service.geocodeTimepad(input))
+                assertEquals(1, calls.get())
+            } finally {
+                service.shutdown()
+                server.stop(0)
+            }
+        }
+    }
+
     private fun server(
         status: Int = 200,
         contentType: String = "application/json",

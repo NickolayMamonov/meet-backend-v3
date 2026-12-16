@@ -243,6 +243,31 @@ class TimepadIngestionOrchestrationTest {
     }
 
     @Test
+    fun `maximal unsupported observations cannot starve the later supported event`() {
+        org.junit.jupiter.api.Assertions.assertTimeout(java.time.Duration.ofSeconds(15)) {
+            for (supported in listOf(false, true)) {
+                val events = (0 until 1000).map {
+                    raw("event-$it").copy(address = "а".repeat(2037) + " 1, стр. хх")
+                }.toMutableList()
+                if (supported) events[999] = raw("supported").copy(address = "ул.Волочаевская 5, к.1")
+                val snapshot = ProviderFetchResult.Complete(events, emptySet(), 1000)
+                val provider = ControlledProvider { snapshot }
+                val (service, apply, upsert) = service(provider)
+                service.runProvider(provider)
+                if (supported) {
+                    verify(upsert).prepareTimepadPoint(events.last(), null)
+                    org.mockito.Mockito.verifyNoMoreInteractions(upsert)
+                } else verifyNoInteractions(upsert)
+                verify(apply).apply(
+                    any(IngestionRun::class.java) ?: IngestionRun(EventSource.TIMEPAD),
+                    any(Instant::class.java) ?: Instant.EPOCH,
+                    org.mockito.ArgumentMatchers.eq(snapshot) ?: snapshot, isNull(),
+                )
+            }
+        }
+    }
+
+    @Test
     fun `successful preparation is separate from source event and permits later venue next run`() {
         val events = listOf(raw("first"), raw("second"))
         val savedRows = mutableListOf<Meeting>()

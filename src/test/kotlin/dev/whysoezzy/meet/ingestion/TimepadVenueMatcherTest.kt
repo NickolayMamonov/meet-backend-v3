@@ -5,6 +5,8 @@ import tools.jackson.databind.ObjectMapper
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertNotNull
+import java.time.Duration
+import org.junit.jupiter.api.Assertions.assertTimeout
 
 class TimepadVenueMatcherTest {
     private val mapper = ObjectMapper()
@@ -64,11 +66,11 @@ class TimepadVenueMatcherTest {
     @Test
     fun `unsupported input and mismatched structures fail closed`() {
         listOf(
-            "Новодмитровская, 1, корпус 1", "Новодмитровская, 1c1",
+            "Новодмитровская, 1, корпус", "Новодмитровская, 1c1",
             "Новодмитровская, 1/1", "Новодмитровская, 1а", "Новодмитровская 2, 1",
             "переулок Новодмитровский, 1", "Новодмитровская, 1, стр 1 офис 2",
             "Новодмитровская\u0000, 1", "x".repeat(2049), "Новодмитровская, 1, стр 1, офис 2",
-            "Новодмитровская, 1, стр 1, стр 2", "Новодмитровская, 1, к 1",
+            "Новодмитровская, 1, стр 1, стр 2", "Новодмитровская, 1, к 0",
             "НоводмитровскаяУлица, 1", "foo, Новодмитровская, 1",
         ).forEach { assertNull(TimepadVenueMatcher.parseInput(it), it) }
         assertNull(
@@ -83,6 +85,70 @@ class TimepadVenueMatcherTest {
                 listOf(TimepadVenueMatcher.parseCandidate(candidate(road = "Новодмитровская", house = "1 стр 2"))),
             ),
         )
+    }
+
+    @Test
+    fun `observed addresses match only exact typed road house corpus and structure`() {
+        val street = TimepadVenueMatcher.parseInput("ул.Волочаевская 5, к.1")!!
+        val avenue = TimepadVenueMatcher.parseInput("Ленинградский проспект, д. 36, стр. 41")!!
+        assertEquals(TimepadVenueMatcher.Venue("волочаевская", "5", null, "1"), street)
+        assertEquals(TimepadVenueMatcher.Venue(
+            "ленинградский", "36", "41", roadType = TimepadVenueMatcher.RoadType.AVENUE,
+        ), avenue)
+        for (house in listOf("5к1", "5 к 1", "5, к.1", "5 корпус 1", "5 корп. 1")) {
+            assertEquals(street, TimepadVenueMatcher.parseCandidate(
+                candidate(road = "Волочаевская улица", house = house),
+            ).venue)
+        }
+        for (road in listOf("Ленинградский проспект", "проспект Ленинградский")) {
+            assertEquals(avenue, TimepadVenueMatcher.parseCandidate(
+                candidate(road = road, house = "36с41"),
+            ).venue)
+        }
+        assertEquals(Coordinates(55.0, 37.0), TimepadVenueMatcher.select(street, listOf(
+            TimepadVenueMatcher.parseCandidate(candidate(road = "ул.Волочаевская", house = "5к1")),
+        )))
+        for ((road, house) in listOf(
+            "Волочаевская проспект" to "5к1", "Волочаевская" to "5к1",
+            "Другая улица" to "5к1", "Волочаевская улица" to "6к1",
+            "Волочаевская улица" to "5", "Волочаевская улица" to "5к2",
+            "Волочаевская улица" to "5с1", "Волочаевская улица" to "5к1с1",
+        )) assertNull(TimepadVenueMatcher.select(street, listOf(
+            TimepadVenueMatcher.parseCandidate(candidate(road = road, house = house)),
+        )), "$road $house")
+        for ((road, house) in listOf(
+            "Ленинградский улица" to "36с41", "Ленинградский проспект" to "36",
+            "Ленинградский проспект" to "36с42", "Ленинградский проспект" to "36к41",
+        )) assertNull(TimepadVenueMatcher.select(avenue, listOf(
+            TimepadVenueMatcher.parseCandidate(candidate(road = road, house = house)),
+        )), "$road $house")
+        val both = TimepadVenueMatcher.parseInput("улица Волочаевская 5к1с2")!!
+        assertEquals("1", both.corpus)
+        assertEquals("2", both.structure)
+        for (input in listOf(
+            "ул.Волочаевская5к1", "Волочаевская, 5с2к1", "Волочаевская 5к1к2",
+            "Волочаевская 5, к.01", "Волочаевская 5k1", "Волочаевская 5/1",
+            "ул.Волочаевская улица 5", "улица проспект Волочаевская 5",
+            "Волочаевская переулок 5", "Волочаевская 5, , к.1", "Волочаевская 5к1 офис 2",
+        )) assertNull(TimepadVenueMatcher.parseInput(input), input)
+    }
+
+    @Test
+    fun `maximal adversarial input has bounded forward parsing work`() {
+        assertTimeout(Duration.ofSeconds(10)) {
+            assertNotNull(TimepadVenueMatcher.parseInput("а".repeat(2046) + " 1"))
+            assertNull(TimepadVenueMatcher.parseInput("а".repeat(2047) + " 1"))
+            assertNotNull(TimepadVenueMatcher.parseInput("𐐀".repeat(2046) + " 1"))
+            assertNull(TimepadVenueMatcher.parseInput("𐐀".repeat(2047) + " 1"))
+            val inputs = listOf(
+                "а ".repeat(1024), "1 ".repeat(1024),
+                "а".repeat(2037) + " 1, стр. хх",
+                "а".repeat(2047) + ",",
+            )
+            repeat(1000) {
+                inputs.forEach { input -> assertNull(TimepadVenueMatcher.parseInput(input)) }
+            }
+        }
     }
 
     @Test
