@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.7.2](https://github.com/NickolayMamonov/meet-backend-v3/compare/v1.7.1...v1.7.2) (2026-12-23)
+
+
+### Fixes
+
+* add bounded stopped v3 LocationIQ OFF recovery ([#175](https://github.com/NickolayMamonov/meet-backend-v3/issues/175)) ([5fdf98d](https://github.com/NickolayMamonov/meet-backend-v3/commit/5fdf98d0984a75e373d3508d6d8904d4d419ed97))
+* allow explicit ordinary deploy from stopped backend ([c32c15d](https://github.com/NickolayMamonov/meet-backend-v3/commit/c32c15d1a8a4781b0bb74321cb1cd5dd1ab7f7f7))
+* allow explicit ordinary deploy from stopped backend ([268bb48](https://github.com/NickolayMamonov/meet-backend-v3/commit/268bb48f3ec2df52741ec790d8b08527d54bc824))
+* hash resolved LocationIQ compose model ([#174](https://github.com/NickolayMamonov/meet-backend-v3/issues/174)) ([97f1c14](https://github.com/NickolayMamonov/meet-backend-v3/commit/97f1c14054c7ec37863f1f06e906b194dfc58336))
+* require expected tooling sha for LocationIQ enable ([#173](https://github.com/NickolayMamonov/meet-backend-v3/issues/173)) ([bfd3e08](https://github.com/NickolayMamonov/meet-backend-v3/commit/bfd3e083f3ddc1e06677841adc8cab32f8de59cd))
+* stabilize stopped backend mount inspection order ([e760e36](https://github.com/NickolayMamonov/meet-backend-v3/commit/e760e3686129c1ce61217d1619c19511b8d419c9))
+* **timepad:** match real venue address forms and bound selection ([06d10db](https://github.com/NickolayMamonov/meet-backend-v3/commit/06d10db05aa22367ac5a96fb3fd0758730e92e9d))
+* validate declared legacy bind mount representations ([9c405cf](https://github.com/NickolayMamonov/meet-backend-v3/commit/9c405cf6a184c2470e362b90676d3f1128e1c959))
+* validate public Docker recovery state ([#176](https://github.com/NickolayMamonov/meet-backend-v3/issues/176)) ([8184b18](https://github.com/NickolayMamonov/meet-backend-v3/commit/8184b186a55975613ae2eeebb24c5968c0dec688))
+* verify effective stopped backend settings on Compose hash drift ([1d0d593](https://github.com/NickolayMamonov/meet-backend-v3/commit/1d0d593ab61b9e8dfa57153e8a064314a84ee31f))
+
 ## [1.7.1](https://github.com/NickolayMamonov/meet-backend-v3/compare/v1.7.0...v1.7.1) (2026-11-28)
 
 
