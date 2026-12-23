@@ -29,10 +29,10 @@ cover that tuple and immutable predecessor release ID `367640510`, version
 `1.0.1`. Compare canonical bytes before and after every hosted checkpoint.
 Any mismatch is a hard stop.
 
-The one-time continuation authority is release ID `377201468`, tag `v1.3.0`,
+The historical continuation inventory includes release ID `377201468`, tag `v1.3.0`,
 version `1.3.0`, and source
 `a7abfe04f6852f479291a4710ebdee23e9ae8a34`. Its exact pending draft is the
-only continuation admitted for materialization: `draft:true`,
+supported pending state admitted for materialization: `draft:true`,
 `immutable:false`, `prerelease:false`, `published_at:null`, zero assets,
 an absent tag ref, and exactly empty `$TAG`, `$VERSION`,
 `sha-$SOURCE_SHA`, and `latest` registry state. An exact immutable published
@@ -41,7 +41,65 @@ also normal resolution, while every other object or state for this ID fails
 closed. It is never deleted, recreated, retagged, or adopted through a
 different tuple.
 
+The inventory also retains release ID `421705542`, tag `v1.5.1`, version
+`1.5.1`, source `51bac7c8ab8284dfbef7d72d1e6d61e5d61539ce`.
+The dated v1.7.2 authority below adds one exact tuple with these same gates.
+More than one pending authorized tuple blocks selection.
+
 ## Historical recovery records
+
+### December 23, 2026: exact v1.7.2 continuation authority
+
+Operator approved the existing guarded continuation route for release ID
+`493798356`, tag `v1.7.2`, version `1.7.2`, source
+`4198f8b516789470ab971ab90a0a3ce481c4b717`. Coordinator evidence records
+normal controller run `51209163989` creating this empty draft, followed by
+a GitHub HTML error during Release Please processing. Owner-authenticated
+metadata reads and independent review confirmed a mutable, unpublished,
+non-prerelease draft with zero assets. Dev CI `51209163817` succeeded.
+
+The exact tuple is added to both the workflow inventory and helper case.
+Current/source version authority, source ancestry, exact pending draft,
+absent tag ref, four empty registry aliases, protected history, policy-reader,
+exact-source CI, protected environment and publish-last gates apply.
+A new normal dev-push workflow run uses this updated source. Delivery belongs
+to the parent coordinator; server deployment requires separate authority.
+
+Local source preparation base is
+`4198f8b516789470ab971ab90a0a3ce481c4b717`, tree
+`92e802bba1f34c4e07afc4477cbaa42428f1b6ad`, in worktree 595.
+The source plan adds this one tuple to two inventories, extends existing
+fixture/static-contract coverage and records verification here. Reviewer c16
+approved the narrow prospective route before operator source authorization;
+exact implementation review follows local checks.
+
+- [x] Verify clean tracked base and preserve `.offline-tools/`.
+- [x] Record bounded plan, exact authority and concrete code/test/doc paths.
+- [x] Add exact tuple and static inventory assertions.
+- [x] Extend exact-tuple admission, selector and guard rejection fixtures.
+- [x] Run serialized offline fixtures, syntax and whitespace checks.
+- [ ] Commit scoped local source and obtain independent exact-final review.
+
+Local verification on December 23:
+
+- Native Git Bash: empty-release continuation fixtures, controller output
+  contract and bootstrap verifier PASS. The new tuple admits its exact empty
+  draft and rejects tuple/state/asset/tag/registry/ancestry/version drift.
+  Published completion and multiple-pending selector cases also pass.
+- Fifteen broader offline fixture scripts PASS: continuation classification,
+  page normalization, pre-action routing, descriptor resolution/schema,
+  registry state, tag refs, protected snapshot, reader credential routing,
+  publication tooling routing, post-publication routing, mutation policy,
+  current-action freshness, controller queue and artifact-attestation gate.
+- Immutable-release policy and proof fixtures PASS. The credential-reader
+  fixture skips under native Git Bash for POSIX path semantics; its Ubuntu WSL
+  run PASS using the existing local jq adapter and fake transport.
+- Changed shell-file syntax, ShellCheck at warning severity and
+  `git diff --check` PASS. Default ShellCheck reports informational diagnostics
+  for literal shell/jq contract snippets. Local actionlint rejects the existing
+  `concurrency.queue: max` key identically on base and edited workflow.
+- All fixture transports are local/fake. Release publication evidence belongs
+  to the subsequent normal hosted controller and its immutable-proof gates.
 
 Release ID `371012814` was the prior quarantined `v1.2.0` continuation,
 with source `9b6d2b06c0336ab8d153564dcf6328e81c4d7b36`. That tuple is

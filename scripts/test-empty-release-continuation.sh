@@ -9,6 +9,7 @@ trap 'rm -r -- "$TMP"' EXIT
 REPO=$ROOT_DIR
 SOURCE=a7abfe04f6852f479291a4710ebdee23e9ae8a34
 SOURCE_151=51bac7c8ab8284dfbef7d72d1e6d61e5d61539ce
+SOURCE_172=4198f8b516789470ab971ab90a0a3ce481c4b717
 
 jq -n --arg source "$SOURCE" '[{
   id:377201468,name:"v1.3.0",tag_name:"v1.3.0",target_commitish:$source,immutable:false,draft:true,
@@ -328,6 +329,66 @@ expect_selector absent/// "$TMP/absent.json"
 expect_selector "pending/377201468/v1.3.0/$SOURCE" "$TMP/releases.json"
 expect_selector "pending/421705542/v1.5.1/$SOURCE_151" "$TMP/releases-151.json"
 
+# The v1.7.2 grant binds one exact tuple and all existing admission guards.
+jq -n --arg source "$SOURCE_172" '[{
+  id:493798356,name:"v1.7.2",tag_name:"v1.7.2",target_commitish:$source,
+  immutable:false,draft:true,prerelease:false,published_at:null,assets:[]
+}]' >"$TMP/releases-172.json"
+printf '%s\n' 'v1.7.2 absent' '1.7.2 absent' "sha-$SOURCE_172 absent" \
+  'latest=absent' 'state=empty' >"$TMP/registry-172.txt"
+DEV_172_DESCENDANT=$(authority_commit "$AUTH_GIT" 1.7.2 "$SOURCE_172")
+DEV_172_VERSION_DRIFT=$(authority_commit "$AUTH_GIT" 1.7.3 "$SOURCE_172")
+DEV_172_NON_ANCESTOR=$(authority_commit "$AUTH_GIT" 1.7.2 "$SOURCE_151")
+run_admission_172() {
+  local dev=${1:-$DEV_172_DESCENDANT} releases=${2:-$TMP/releases-172.json}
+  local registry=${3:-$TMP/registry-172.txt} refs=${4:-$TMP/refs.json}
+  local id=${5:-493798356} tag=${6:-v1.7.2} version=${7:-1.7.2} source=${8:-$SOURCE_172}
+  env -u GIT_DIR -u GIT_WORK_TREE "$ADMIT" --repository owner/repo \
+    --repo-dir "$AUTH_REPO" --dev-ref "$dev" --release-id "$id" \
+    --tag "$tag" --version "$version" --source-sha "$source" \
+    --releases-file "$releases" --registry-state-file "$registry" --refs-file "$refs"
+}
+run_admission_172 | grep -Fx 'route=materialize'
+expect_selector "pending/493798356/v1.7.2/$SOURCE_172" "$TMP/releases-172.json"
+expect_rejection_message 'release source is not an ancestor of current dev' \
+  run_admission_172 "$DEV_172_NON_ANCESTOR"
+expect_rejection_message 'release and current dev version authority must both remain exact' \
+  run_admission_172 "$DEV_172_VERSION_DRIFT"
+for tuple_field in id tag version source; do
+  id=493798356 tag=v1.7.2 version=1.7.2 source=$SOURCE_172
+  case "$tuple_field" in
+    id) id=493798357 ;;
+    tag) tag=v1.7.3 ;;
+    version) version=1.7.3 ;;
+    source) source=$SOURCE_151 ;;
+  esac
+  expect_rejection run_admission_172 "$DEV_172_DESCENDANT" "$TMP/releases-172.json" \
+    "$TMP/registry-172.txt" "$TMP/refs.json" "$id" "$tag" "$version" "$source"
+done
+for filter in \
+  '.[0].id=493798357' '.[0].tag_name="v1.7.3"' '.[0].name="other"' \
+  '.[0].target_commitish="dev"' '.[0].draft=false' '.[0].immutable=true' \
+  '.[0].prerelease=true' '.[0].published_at="2026-12-23T00:00:00Z"' \
+  '.[0].assets=[{name:"partial"}]' '. + [.[0]]' '.=[]' \
+  '.[0].draft="true"'; do
+  jq "$filter" "$TMP/releases-172.json" >"$TMP/mutated-172.json"
+  expect_rejection run_admission_172 "$DEV_172_DESCENDANT" "$TMP/mutated-172.json"
+done
+for alias in "v1.7.2 absent" "1.7.2 absent" "sha-$SOURCE_172 absent" "latest=absent"; do
+  awk -v alias="$alias" '$0 == alias { print "populated"; next } { print }' \
+    "$TMP/registry-172.txt" >"$TMP/populated-172.txt"
+  expect_rejection_message 'candidate registry is not exactly empty' \
+    run_admission_172 "$DEV_172_DESCENDANT" "$TMP/releases-172.json" "$TMP/populated-172.txt"
+done
+jq --arg source "$SOURCE_172" '.refs["v1.7.2"]={type:"commit",sha:$source}' \
+  "$TMP/refs.json" >"$TMP/refs-172-present.json"
+expect_rejection_message 'release tag ref unexpectedly exists' \
+  run_admission_172 "$DEV_172_DESCENDANT" "$TMP/releases-172.json" \
+  "$TMP/registry-172.txt" "$TMP/refs-172-present.json"
+jq -s '.[0] + .[1]' "$TMP/releases-151.json" "$TMP/releases-172.json" \
+  >"$TMP/multiple-pending-172.json"
+expect_rejection bash "$selector_script" "$TMP/multiple-pending-172.json"
+
 jq -n --arg source "$SOURCE_151" '[
   {
     id:421705542,name:"v1.5.1",tag_name:"v1.5.1",target_commitish:$source,
@@ -341,6 +402,12 @@ jq -n --arg source "$SOURCE_151" '[
   }
 ]' >"$TMP/published-151.json"
 expect_selector absent/// "$TMP/published-151.json"
+# Completed publication follows the existing normal resolver route.
+jq --arg source "$SOURCE_172" \
+  '.[0].id=493798356 | .[0].name="v1.7.2" | .[0].tag_name="v1.7.2" |
+   .[0].target_commitish=$source' "$TMP/published-151.json" >"$TMP/published-172.json"
+expect_selector absent/// "$TMP/published-172.json"
+expect_rejection run_admission_172 "$DEV_172_DESCENDANT" "$TMP/published-172.json"
 jq -n --arg source "$SOURCE_151" '[{
   id:421705542,name:"v1.5.1",tag_name:"v1.5.1",target_commitish:$source,
   immutable:false,draft:"yes",prerelease:false,published_at:null,assets:[]
