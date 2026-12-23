@@ -65,20 +65,19 @@ exact-source CI, protected environment and publish-last gates apply.
 A new normal dev-push workflow run uses this updated source. Delivery belongs
 to the parent coordinator; server deployment requires separate authority.
 
-Local source preparation base is
-`4198f8b516789470ab971ab90a0a3ce481c4b717`, tree
-`92e802bba1f34c4e07afc4477cbaa42428f1b6ad`, in worktree 595.
-The source plan adds this one tuple to two inventories, extends existing
-fixture/static-contract coverage and records verification here. Reviewer c16
-approved the narrow prospective route before operator source authorization;
-exact implementation review follows local checks.
+Correction evidence:
 
-- [x] Verify clean tracked base and preserve `.offline-tools/`.
-- [x] Record bounded plan, exact authority and concrete code/test/doc paths.
-- [x] Add exact tuple and static inventory assertions.
-- [x] Extend exact-tuple admission, selector and guard rejection fixtures.
+- [x] Bind the correction to source `4198f8b516789470ab971ab90a0a3ce481c4b717`,
+  tree `92e802bba1f34c4e07afc4477cbaa42428f1b6ad`.
+- [x] Add the exact tuple to both inventories and static contract assertions.
+- [x] Verify admission, selector and guard rejection fixtures.
 - [x] Run serialized offline fixtures, syntax and whitespace checks.
-- [ ] Commit scoped local source and obtain independent exact-final review.
+- [x] Independently review source commit
+  `8cfc45e24a9a961ba4af84791ffcad743cf00dbb`, tree
+  `1bc691ec96205c0503338702c39a717c447c842c`: PASS, zero blocking findings.
+  Independent checks passed for empty-continuation fixtures, controller output
+  contract, bootstrap verification, changed-script syntax, warning-severity
+  ShellCheck and diff whitespace.
 
 Local verification on December 23:
 
