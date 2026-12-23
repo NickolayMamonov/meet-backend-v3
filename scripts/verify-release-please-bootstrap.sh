@@ -167,6 +167,7 @@ grep -Fq 'gh release verify-asset <tag>' <<<"$runbook" ||
 for required_text in \
   '377201468 1.3.0 a7abfe04f6852f479291a4710ebdee23e9ae8a34' \
   '421705542 1.5.1 51bac7c8ab8284dfbef7d72d1e6d61e5d61539ce' \
+  '493798356 1.7.2 4198f8b516789470ab971ab90a0a3ce481c4b717' \
   'while read -r candidate_id candidate_version candidate_source; do' \
   'candidate_state=$(scripts/classify-release-continuation.sh \' \
   '--release-id "$candidate_id"' \
