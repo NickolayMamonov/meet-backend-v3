@@ -340,7 +340,7 @@ DEV_172_DESCENDANT=$(authority_commit "$AUTH_GIT" 1.7.2 "$SOURCE_172")
 DEV_172_VERSION_DRIFT=$(authority_commit "$AUTH_GIT" 1.7.3 "$SOURCE_172")
 DEV_172_NON_ANCESTOR=$(authority_commit "$AUTH_GIT" 1.7.2 "$SOURCE_151")
 run_admission_172() {
-  local dev=${1:-$DEV_172_DESCENDANT} releases=${2:-$TMP/releases-172.json}
+  local dev=$1 releases=${2:-$TMP/releases-172.json}
   local registry=${3:-$TMP/registry-172.txt} refs=${4:-$TMP/refs.json}
   local id=${5:-493798356} tag=${6:-v1.7.2} version=${7:-1.7.2} source=${8:-$SOURCE_172}
   env -u GIT_DIR -u GIT_WORK_TREE "$ADMIT" --repository owner/repo \
@@ -348,7 +348,7 @@ run_admission_172() {
     --tag "$tag" --version "$version" --source-sha "$source" \
     --releases-file "$releases" --registry-state-file "$registry" --refs-file "$refs"
 }
-run_admission_172 | grep -Fx 'route=materialize'
+run_admission_172 "$DEV_172_DESCENDANT" | grep -Fx 'route=materialize'
 expect_selector "pending/493798356/v1.7.2/$SOURCE_172" "$TMP/releases-172.json"
 expect_rejection_message 'release source is not an ancestor of current dev' \
   run_admission_172 "$DEV_172_NON_ANCESTOR"
